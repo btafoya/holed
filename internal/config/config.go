@@ -36,8 +36,11 @@ type DNS struct {
 	// BogusPriv answers reverse lookups for private ranges with NXDOMAIN
 	// instead of forwarding them upstream (unless a conditional forward or
 	// local record applies).
-	BogusPriv bool  `toml:"bogus_priv"`
-	Cache     Cache `toml:"cache"`
+	BogusPriv bool `toml:"bogus_priv"`
+	// DNSSEC validates answers (AD bit set when secure, SERVFAIL when bogus).
+	// With mode "forward" the upstreams must be DNSSEC-aware.
+	DNSSEC bool  `toml:"dnssec"`
+	Cache  Cache `toml:"cache"`
 }
 
 type Cache struct {

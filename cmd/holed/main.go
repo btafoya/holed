@@ -123,8 +123,19 @@ func run() error {
 			"invalid_regex", st.InvalidRegex, "clients", st.Clients)
 	}
 	zone := &localdns.Zone{}
-	fwd := &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}
-	cond := &localdns.Conditional{Default: fwd, BogusPriv: cfg.DNS.BogusPriv}
+	var upstream resolver.Resolver
+	switch cfg.DNS.Mode {
+	case "forward":
+		upstream = &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}
+	case "recursive":
+		upstream = &resolver.Recursive{}
+	case "hybrid": // recursive first, forwarders if it fails
+		upstream = resolver.Hybrid{Primary: &resolver.Recursive{}, Fallback: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}}
+	}
+	if cfg.DNS.DNSSEC {
+		upstream = &resolver.Validator{Inner: upstream}
+	}
+	cond := &localdns.Conditional{Default: upstream, BogusPriv: cfg.DNS.BogusPriv}
 	reloadLocal := func() {
 		zs, err := zone.Reload(ctx0, gdb, cfg.DNS.HostsFiles)
 		if err != nil {
@@ -142,9 +153,6 @@ func run() error {
 	}
 	reload()
 	reloadLocal()
-	if cfg.DNS.Mode != "forward" {
-		return fmt.Errorf("dns.mode %q not implemented yet (only \"forward\")", cfg.DNS.Mode)
-	}
 	ql := querylog.New(qdb)
 	defer ql.Close()
 	h := &server.Handler{
