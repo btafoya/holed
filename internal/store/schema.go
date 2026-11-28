@@ -84,6 +84,30 @@ CREATE TABLE info (
   property TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+`, `
+-- Local DNS records answered authoritatively (holed's own design).
+CREATE TABLE local_record (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('A','AAAA','CNAME','PTR')),
+  value TEXT NOT NULL,
+  ttl INTEGER NOT NULL DEFAULT 0,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  comment TEXT,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  UNIQUE (name, type, value)
+);
+
+-- Conditional forwarding: match is a domain suffix ("lan") or a CIDR
+-- ("192.168.1.0/24", applied to reverse lookups).
+CREATE TABLE conditional_forward (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  match TEXT NOT NULL UNIQUE,
+  server TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  comment TEXT,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int))
+);
 `}
 
 // QueriesMigrations is holed's own query-log schema (clean design).

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -12,15 +13,17 @@ import (
 
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/filter"
+	"github.com/btafoya/holed/internal/localdns"
 	"github.com/btafoya/holed/internal/resolver"
 )
 
-// Handler is the query pipeline: validate, filter, cache, resolve, cache
-// store, then CNAME-target inspection. Later phases add local DNS before
-// the filter.
+// Handler is the query pipeline: validate, local records, filter, cache,
+// resolve, cache store, then CNAME-target inspection. Local records are
+// answered before the filter, so local names are never blocked.
 type Handler struct {
 	Resolver resolver.Resolver
 	Cache    *cache.Cache
+	Local    *localdns.Zone // nil disables local records
 	Filter   *filter.Filter // nil disables blocking
 	Block    Blocker
 	Log      *slog.Logger
@@ -61,29 +64,21 @@ func (h *Handler) handle(client netip.Addr, r *dns.Msg) *dns.Msg {
 		return reply(r, dns.RcodeFormatError)
 	}
 
+	if ans, ok := h.Local.Lookup(r.Question[0]); ok {
+		return h.localReply(client, r, ans)
+	}
+
 	dec := h.Filter.Decide(client, r.Question[0].Name)
 	if dec.Blocked {
 		return h.Block.Reply(r)
 	}
 
-	resp := h.Cache.Get(r)
-	if resp == nil {
-		timeout := h.Timeout
-		if timeout <= 0 {
-			timeout = 5 * time.Second
+	resp, err := h.lookup(r)
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Warn("resolve failed", "name", r.Question[0].Name, "err", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-
-		var err error
-		resp, err = h.Resolver.Resolve(ctx, r)
-		if err != nil || resp == nil {
-			if h.Log != nil {
-				h.Log.Warn("resolve failed", "name", r.Question[0].Name, "err", err)
-			}
-			return reply(r, dns.RcodeServerFailure)
-		}
-		h.Cache.Put(r, resp) // stores a copy; the real answer is cached unfiltered
+		return reply(r, dns.RcodeServerFailure)
 	}
 
 	// Deep inspection: block if any CNAME target is itself blocked, unless
@@ -106,5 +101,60 @@ func reply(r *dns.Msg, rcode int) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetRcode(r, rcode)
 	m.RecursionAvailable = true
+	return m
+}
+
+// lookup returns the cached or freshly resolved answer for r. The returned
+// message is private to the caller.
+func (h *Handler) lookup(r *dns.Msg) (*dns.Msg, error) {
+	if hit := h.Cache.Get(r); hit != nil {
+		return hit, nil
+	}
+	timeout := h.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	resp, err := h.Resolver.Resolve(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("empty response")
+	}
+	h.Cache.Put(r, resp) // stores a copy; the real answer is cached unfiltered
+	return resp, nil
+}
+
+// localReply builds the authoritative reply for a local answer, resolving
+// the target of a local CNAME that points outside the local zone.
+func (h *Handler) localReply(client netip.Addr, r *dns.Msg, ans localdns.Answer) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Authoritative = true
+	m.RecursionAvailable = true
+	m.Answer = ans.RRs
+	if ans.Chase == "" {
+		return m
+	}
+	if h.Filter.Decide(client, ans.Chase).Blocked {
+		return h.Block.Reply(r)
+	}
+	q2 := new(dns.Msg)
+	q2.SetQuestion(dns.Fqdn(ans.Chase), r.Question[0].Qtype)
+	q2.RecursionDesired = true
+	resp, err := h.lookup(q2)
+	if err != nil {
+		return reply(r, dns.RcodeServerFailure)
+	}
+	for _, rr := range resp.Answer {
+		if cn, ok := rr.(*dns.CNAME); ok && h.Filter.Decide(client, cn.Target).Blocked {
+			return h.Block.Reply(r)
+		}
+	}
+	m.Authoritative = false
+	m.Answer = append(m.Answer, resp.Answer...)
+	m.Rcode = resp.Rcode
 	return m
 }

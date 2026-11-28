@@ -30,7 +30,13 @@ type DNS struct {
 	Listen    []string `toml:"listen"`    // host:port, UDP+TCP
 	Upstreams []string `toml:"upstreams"` // host:port (plain) for now
 	Mode      string   `toml:"mode"`      // forward|recursive|hybrid
-	Cache     Cache    `toml:"cache"`
+	// HostsFiles are /etc/hosts-style files served as local records.
+	HostsFiles []string `toml:"hosts_files"`
+	// BogusPriv answers reverse lookups for private ranges with NXDOMAIN
+	// instead of forwarding them upstream (unless a conditional forward or
+	// local record applies).
+	BogusPriv bool  `toml:"bogus_priv"`
+	Cache     Cache `toml:"cache"`
 }
 
 type Cache struct {
@@ -64,6 +70,7 @@ func Default() Config {
 			Listen:    []string{":53"},
 			Upstreams: []string{"1.1.1.1:53", "9.9.9.9:53"},
 			Mode:      "forward",
+			BogusPriv: true,
 			Cache:     Cache{Size: 10000, MinTTL: 0, MaxTTL: 24 * time.Hour},
 		},
 		Blocking: Blocking{Enabled: true, Mode: "null", IPv4: "0.0.0.0", IPv6: "::"},

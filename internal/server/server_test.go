@@ -15,6 +15,7 @@ import (
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/gravity"
+	"github.com/btafoya/holed/internal/localdns"
 	"github.com/btafoya/holed/internal/resolver"
 	"github.com/btafoya/holed/internal/store"
 )
@@ -259,5 +260,128 @@ func TestCNAMEInspection(t *testing.T) {
 		if r.Rcode != dns.RcodeNameError {
 			t.Fatalf("pass %d: CNAME to blocked target should be blocked, rcode=%d", i, r.Rcode)
 		}
+	}
+}
+
+// --- Phase 4: local DNS and conditional forwarding ---
+
+func startLocal(t *testing.T, records [][3]string, conds [][2]string, blocklist string, upstream string) string {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.OpenGravity(filepath.Join(dir, "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	for _, r := range records {
+		if err := localdns.AddRecord(ctx, db, r[0], r[1], r[2], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range conds {
+		if err := localdns.AddConditional(ctx, db, c[0], c[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if blocklist != "" {
+		p := filepath.Join(dir, "l.txt")
+		os.WriteFile(p, []byte(blocklist), 0o600)
+		gravity.AddAdlist(ctx, db, p, "")
+		gravity.Update(ctx, db, nil, nil)
+	}
+	zone := &localdns.Zone{}
+	if _, err := zone.Reload(ctx, db, nil); err != nil {
+		t.Fatal(err)
+	}
+	cond := &localdns.Conditional{
+		Default:   &resolver.Forwarder{Upstreams: []string{upstream}, Timeout: 500 * time.Millisecond},
+		BogusPriv: true,
+		Timeout:   500 * time.Millisecond,
+	}
+	if _, _, err := cond.Reload(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	flt := &filter.Filter{}
+	flt.Reload(ctx, db)
+	h := &Handler{Resolver: cond, Local: zone, Filter: flt, Cache: cache.New(cache.Config{Size: 100}),
+		Block: Blocker{Mode: "nxdomain"}}
+	s := New(h, nil)
+	addr, err := s.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(cctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return addr.String()
+}
+
+func TestLocalRecordsBypassUpstreamAndBlocklist(t *testing.T) {
+	up, hits := startUpstream(t)
+	addr := startLocal(t,
+		[][3]string{{"nas.lan", "A", "192.168.1.10"}, {"blocked.example.com", "A", "10.0.0.7"}},
+		nil, "blocked.example.com\n", up)
+
+	r := askType(t, addr, "nas.lan.", dns.TypeA)
+	if len(r.Answer) != 1 || r.Answer[0].(*dns.A).A.String() != "192.168.1.10" || !r.Authoritative {
+		t.Fatalf("local A: %v", r)
+	}
+	// Local records win over a blocklist entry for the same name.
+	r = askType(t, addr, "blocked.example.com.", dns.TypeA)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || r.Answer[0].(*dns.A).A.String() != "10.0.0.7" {
+		t.Fatalf("local should beat blocklist: %v", r)
+	}
+	// Auto PTR and NODATA.
+	r = askType(t, addr, "10.1.168.192.in-addr.arpa.", dns.TypePTR)
+	if len(r.Answer) != 1 || r.Answer[0].(*dns.PTR).Ptr != "nas.lan." {
+		t.Fatalf("PTR: %v", r)
+	}
+	r = askType(t, addr, "nas.lan.", dns.TypeAAAA)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 0 {
+		t.Fatalf("NODATA: %v", r)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("local answers must not reach upstream (%d)", hits.Load())
+	}
+}
+
+func TestLocalCNAMEToExternalIsResolved(t *testing.T) {
+	up, hits := startUpstream(t)
+	addr := startLocal(t, [][3]string{{"app.lan", "CNAME", "svc.example.org"}}, nil, "", up)
+	r := askType(t, addr, "app.lan.", dns.TypeA)
+	if len(r.Answer) != 2 || hits.Load() != 1 {
+		t.Fatalf("expected CNAME + upstream A (hits=%d): %v", hits.Load(), r)
+	}
+	if _, ok := r.Answer[0].(*dns.CNAME); !ok {
+		t.Fatalf("first answer should be the CNAME: %v", r.Answer)
+	}
+	if a, ok := r.Answer[1].(*dns.A); !ok || a.A.String() != "192.0.2.1" {
+		t.Fatalf("second answer should be upstream A: %v", r.Answer)
+	}
+}
+
+func TestLocalCNAMEToBlockedTarget(t *testing.T) {
+	up, hits := startUpstream(t)
+	addr := startLocal(t, [][3]string{{"app.lan", "CNAME", "ads.example.net"}}, nil, "ads.example.net\n", up)
+	r := askType(t, addr, "app.lan.", dns.TypeA)
+	if r.Rcode != dns.RcodeNameError || hits.Load() != 0 {
+		t.Fatalf("blocked CNAME target: rcode=%d hits=%d", r.Rcode, hits.Load())
+	}
+}
+
+func TestConditionalForwardingEndToEnd(t *testing.T) {
+	up, upHits := startUpstream(t)
+	lan, lanHits := startUpstream(t)
+	addr := startLocal(t, nil, [][2]string{{"corp", lan}}, "", up)
+	askType(t, addr, "svc.corp.", dns.TypeA)
+	askType(t, addr, "example.com.", dns.TypeA)
+	if lanHits.Load() != 1 || upHits.Load() != 1 {
+		t.Fatalf("lan=%d up=%d", lanHits.Load(), upHits.Load())
+	}
+	r := askType(t, addr, "77.0.0.10.in-addr.arpa.", dns.TypePTR) // bogus-priv
+	if r.Rcode != dns.RcodeNameError || upHits.Load() != 1 {
+		t.Fatalf("bogus-priv PTR: rcode=%d uphits=%d", r.Rcode, upHits.Load())
 	}
 }

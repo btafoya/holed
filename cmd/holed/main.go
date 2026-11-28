@@ -8,12 +8,14 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/config"
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/gravity"
+	"github.com/btafoya/holed/internal/localdns"
 	"github.com/btafoya/holed/internal/resolver"
 	"github.com/btafoya/holed/internal/server"
 	"github.com/btafoya/holed/internal/store"
@@ -31,6 +33,8 @@ func run() error {
 	check := flag.Bool("check", false, "validate config and exit")
 	updateGravity := flag.Bool("gravity", false, "download blocklists, rebuild gravity and exit")
 	addList := flag.String("add-list", "", "register a blocklist URL or file path and exit")
+	addRecord := flag.String("add-record", "", "add a local record 'name,TYPE,value[,ttl]' (TYPE: A, AAAA, CNAME, PTR) and exit")
+	addCond := flag.String("add-conditional", "", "add a conditional forward 'match,server' (domain suffix or CIDR) and exit")
 	flag.Parse()
 
 	cfg, err := config.Load(*cfgPath)
@@ -55,6 +59,34 @@ func run() error {
 			return err
 		}
 		fmt.Printf("added adlist %d (run -gravity to download it)\n", id)
+		return nil
+	}
+	if *addRecord != "" {
+		f := strings.Split(*addRecord, ",")
+		if len(f) < 3 || len(f) > 4 {
+			return fmt.Errorf("-add-record wants name,TYPE,value[,ttl]")
+		}
+		ttl := 0
+		if len(f) == 4 {
+			if _, err := fmt.Sscan(f[3], &ttl); err != nil {
+				return fmt.Errorf("bad ttl %q", f[3])
+			}
+		}
+		if err := localdns.AddRecord(ctx0, gdb, f[0], f[1], f[2], ttl); err != nil {
+			return err
+		}
+		fmt.Println("record added (send SIGHUP to a running server to apply)")
+		return nil
+	}
+	if *addCond != "" {
+		f := strings.SplitN(*addCond, ",", 2)
+		if len(f) != 2 {
+			return fmt.Errorf("-add-conditional wants match,server")
+		}
+		if err := localdns.AddConditional(ctx0, gdb, f[0], f[1]); err != nil {
+			return err
+		}
+		fmt.Println("conditional forward added (send SIGHUP to a running server to apply)")
 		return nil
 	}
 	if *updateGravity {
@@ -84,12 +116,32 @@ func run() error {
 			"regex_allow", st.RegexAllow, "regex_deny", st.RegexDeny,
 			"invalid_regex", st.InvalidRegex, "clients", st.Clients)
 	}
+	zone := &localdns.Zone{}
+	fwd := &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}
+	cond := &localdns.Conditional{Default: fwd, BogusPriv: cfg.DNS.BogusPriv}
+	reloadLocal := func() {
+		zs, err := zone.Reload(ctx0, gdb, cfg.DNS.HostsFiles)
+		if err != nil {
+			log.Error("local records reload failed; keeping previous", "err", err)
+		} else {
+			log.Info("local records loaded", "names", zs.Names, "records", zs.Records,
+				"hosts_entries", zs.HostsEntries, "invalid", zs.Invalid)
+		}
+		n, bad, err := cond.Reload(ctx0, gdb)
+		if err != nil {
+			log.Error("conditional forwarding reload failed; keeping previous", "err", err)
+		} else {
+			log.Info("conditional forwarding loaded", "rules", n, "invalid", bad)
+		}
+	}
 	reload()
+	reloadLocal()
 	if cfg.DNS.Mode != "forward" {
 		return fmt.Errorf("dns.mode %q not implemented yet (only \"forward\")", cfg.DNS.Mode)
 	}
 	h := &server.Handler{
-		Resolver: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams},
+		Resolver: cond,
+		Local:    zone,
 		Cache: cache.New(cache.Config{
 			Size: cfg.DNS.Cache.Size, MinTTL: cfg.DNS.Cache.MinTTL, MaxTTL: cfg.DNS.Cache.MaxTTL,
 		}),
@@ -113,6 +165,7 @@ func run() error {
 			select {
 			case <-hup:
 				reload()
+				reloadLocal()
 			case <-ctx.Done():
 				return
 			}
