@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,7 +13,10 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/btafoya/holed/internal/cache"
+	"github.com/btafoya/holed/internal/filter"
+	"github.com/btafoya/holed/internal/gravity"
 	"github.com/btafoya/holed/internal/resolver"
+	"github.com/btafoya/holed/internal/store"
 )
 
 // startUpstream runs a fake authoritative server answering A queries with
@@ -121,5 +127,137 @@ func TestUnsupportedOpcode(t *testing.T) {
 	r, _, err := (&dns.Client{Timeout: 2 * time.Second}).Exchange(q, addr)
 	if err != nil || r.Rcode != dns.RcodeNotImplemented {
 		t.Fatalf("want NOTIMP, got %v err=%v", r, err)
+	}
+}
+
+// --- Phase 3: blocking ---
+
+func startFiltered(t *testing.T, mode string, lists map[string]string, upstreams ...string) (string, *filter.Filter) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.OpenGravity(filepath.Join(dir, "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	for name, content := range lists {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte(content), 0o600)
+		if _, err := gravity.AddAdlist(context.Background(), db, p, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := gravity.Update(context.Background(), db, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	flt := &filter.Filter{}
+	if _, err := flt.Reload(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{
+		Resolver: &resolver.Forwarder{Upstreams: upstreams, Timeout: 500 * time.Millisecond},
+		Cache:    cache.New(cache.Config{Size: 100}),
+		Filter:   flt,
+		Block:    Blocker{Mode: mode, IPv4: netip.MustParseAddr("203.0.113.9")},
+	}
+	s := New(h, nil)
+	addr, err := s.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return addr.String(), flt
+}
+
+func askType(t *testing.T, addr, name string, qt uint16) *dns.Msg {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(name, qt)
+	r, _, err := (&dns.Client{Timeout: 2 * time.Second}).Exchange(q, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestBlockModes(t *testing.T) {
+	up, hits := startUpstream(t)
+	lists := map[string]string{"l.txt": "ads.example.com\n"}
+	cases := []struct {
+		mode  string
+		qtype uint16
+		rcode int
+		ans   string // expected rdata, "" for none
+	}{
+		{"null", dns.TypeA, dns.RcodeSuccess, "0.0.0.0"},
+		{"null", dns.TypeAAAA, dns.RcodeSuccess, "::"},
+		{"null", dns.TypeMX, dns.RcodeSuccess, ""},
+		{"nxdomain", dns.TypeA, dns.RcodeNameError, ""},
+		{"nodata", dns.TypeA, dns.RcodeSuccess, ""},
+		{"refused", dns.TypeA, dns.RcodeRefused, ""},
+		{"ip", dns.TypeA, dns.RcodeSuccess, "203.0.113.9"},
+		{"ip", dns.TypeAAAA, dns.RcodeSuccess, ""}, // no IPv6 configured
+	}
+	for _, c := range cases {
+		addr, _ := startFiltered(t, c.mode, lists, up)
+		r := askType(t, addr, "ads.example.com.", c.qtype)
+		got := ""
+		if len(r.Answer) == 1 {
+			switch a := r.Answer[0].(type) {
+			case *dns.A:
+				got = a.A.String()
+			case *dns.AAAA:
+				got = a.AAAA.String()
+			}
+		}
+		if r.Rcode != c.rcode || got != c.ans || (c.ans == "" && len(r.Answer) != 0) {
+			t.Errorf("%s/%d: rcode=%d answer=%q (%v)", c.mode, c.qtype, r.Rcode, got, r.Answer)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("blocked queries must not reach the upstream (%d hits)", hits.Load())
+	}
+}
+
+func TestUnblockedPassesThroughAndToggle(t *testing.T) {
+	up, hits := startUpstream(t)
+	addr, flt := startFiltered(t, "null", map[string]string{"l.txt": "ads.example.com\n"}, up)
+	if r := askType(t, addr, "fine.example.com.", dns.TypeA); len(r.Answer) != 1 || hits.Load() != 1 {
+		t.Fatalf("clean domain should be forwarded: %v", r)
+	}
+	flt.SetEnabled(false)
+	r := askType(t, addr, "ads.example.com.", dns.TypeA)
+	if a, ok := r.Answer[0].(*dns.A); !ok || a.A.String() != "192.0.2.1" {
+		t.Fatalf("blocking disabled should forward, got %v", r.Answer)
+	}
+}
+
+func TestCNAMEInspection(t *testing.T) {
+	// Upstream answers every A query with a CNAME to tracker.example.net.
+	pc, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		m.Answer = []dns.RR{&dns.CNAME{
+			Hdr:    dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
+			Target: "Tracker.Example.Net.",
+		}}
+		w.WriteMsg(m)
+	})}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go srv.ActivateAndServe()
+	<-started
+	t.Cleanup(func() { srv.Shutdown() })
+
+	addr, _ := startFiltered(t, "nxdomain", map[string]string{"l.txt": "tracker.example.net\n"}, pc.LocalAddr().String())
+	for i := 0; i < 2; i++ { // second pass exercises the cached-response path
+		r := askType(t, addr, "innocent.example.com.", dns.TypeA)
+		if r.Rcode != dns.RcodeNameError {
+			t.Fatalf("pass %d: CNAME to blocked target should be blocked, rcode=%d", i, r.Rcode)
+		}
 	}
 }
