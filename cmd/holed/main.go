@@ -2,13 +2,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/config"
+	"github.com/btafoya/holed/internal/resolver"
+	"github.com/btafoya/holed/internal/server"
 	"github.com/btafoya/holed/internal/store"
 )
 
@@ -45,12 +49,27 @@ func run() error {
 	}
 	defer qdb.Close()
 
-	log.Info("holed started (DNS server not yet implemented: Phase 1)",
-		"gravity_db", cfg.Storage.GravityDB, "queries_db", cfg.Storage.QueriesDB)
+	if cfg.DNS.Mode != "forward" {
+		return fmt.Errorf("dns.mode %q not implemented yet (only \"forward\")", cfg.DNS.Mode)
+	}
+	h := &server.Handler{
+		Resolver: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams},
+		Cache: cache.New(cache.Config{
+			Size: cfg.DNS.Cache.Size, MinTTL: cfg.DNS.Cache.MinTTL, MaxTTL: cfg.DNS.Cache.MaxTTL,
+		}),
+		Log: log,
+	}
+	srv := server.New(h, log)
+	for _, addr := range cfg.DNS.Listen {
+		if _, err := srv.Listen(addr); err != nil {
+			return err
+		}
+	}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	log.Info("holed started", "upstreams", cfg.DNS.Upstreams)
+	err = srv.Serve(ctx)
 	log.Info("shutting down")
-	return nil
+	return err
 }
