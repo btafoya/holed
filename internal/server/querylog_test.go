@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/querylog"
 	"github.com/btafoya/holed/internal/resolver"

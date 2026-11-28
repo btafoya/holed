@@ -3,19 +3,25 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/btafoya/holed/internal/api"
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/config"
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/gravity"
 	"github.com/btafoya/holed/internal/localdns"
+	"github.com/btafoya/holed/internal/querylog"
 	"github.com/btafoya/holed/internal/resolver"
 	"github.com/btafoya/holed/internal/server"
 	"github.com/btafoya/holed/internal/store"
@@ -139,7 +145,10 @@ func run() error {
 	if cfg.DNS.Mode != "forward" {
 		return fmt.Errorf("dns.mode %q not implemented yet (only \"forward\")", cfg.DNS.Mode)
 	}
+	ql := querylog.New(qdb)
+	defer ql.Close()
 	h := &server.Handler{
+		Queries:  ql,
 		Resolver: cond,
 		Local:    zone,
 		Cache: cache.New(cache.Config{
@@ -156,8 +165,53 @@ func run() error {
 		}
 	}
 
+	if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.TLS.Cert, cfg.TLS.Key)
+		if err != nil {
+			return fmt.Errorf("tls: %w", err)
+		}
+		tc := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		if cfg.TLS.DoT != "" {
+			if _, err := srv.ListenDoT(cfg.TLS.DoT, tc); err != nil {
+				return err
+			}
+		}
+		if cfg.TLS.DoH != "" {
+			if _, err := srv.ListenDoH(cfg.TLS.DoH, tc); err != nil {
+				return err
+			}
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	reloadAll := func() { reload(); reloadLocal() }
+	if cfg.API.Listen != "" {
+		api := &api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Token: cfg.API.Token}
+		hs := &http.Server{Addr: cfg.API.Listen, Handler: api.Handler()}
+		ln, err := net.Listen("tcp", cfg.API.Listen)
+		if err != nil {
+			return fmt.Errorf("api listen: %w", err)
+		}
+		go hs.Serve(ln)
+		go func() { <-ctx.Done(); hs.Close() }()
+		log.Info("api listening", "addr", ln.Addr().String(), "auth", cfg.API.Token != "")
+	}
+	go func() { // prune the query log hourly
+		for {
+			if n, err := querylog.Prune(ctx, qdb, cfg.Storage.Retention); err != nil && ctx.Err() == nil {
+				log.Error("query log prune failed", "err", err)
+			} else if n > 0 {
+				log.Info("pruned query log", "rows", n)
+			}
+			select {
+			case <-time.After(time.Hour):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {

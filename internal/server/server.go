@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"sync"
 
 	"github.com/miekg/dns"
@@ -15,6 +16,8 @@ type Server struct {
 	handler dns.Handler
 	log     *slog.Logger
 	srvs    []*dns.Server
+	https   []*http.Server // DoH
+	httpLns []net.Listener
 }
 
 func New(h dns.Handler, log *slog.Logger) *Server {
@@ -51,8 +54,17 @@ func (s *Server) Listen(addr string) (net.Addr, error) {
 // Serve runs all listeners until ctx is cancelled or one fails.
 func (s *Server) Serve(ctx context.Context) error {
 	var started sync.WaitGroup
-	errc := make(chan error, len(s.srvs))
+	errc := make(chan error, len(s.srvs)+len(s.https))
 	var done sync.WaitGroup
+	for i, hs := range s.https {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			if err := hs.Serve(s.httpLns[i]); err != nil && err != http.ErrServerClosed {
+				errc <- err
+			}
+		}()
+	}
 	for _, srv := range s.srvs {
 		started.Add(1)
 		var once sync.Once
@@ -75,6 +87,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	for _, srv := range s.srvs {
 		_ = srv.Shutdown()
+	}
+	for _, hs := range s.https {
+		_ = hs.Close()
 	}
 	done.Wait()
 	return err

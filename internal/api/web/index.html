@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>holed</title>
+<style>
+:root{--bg:#fff;--fg:#1b1f24;--mut:#667085;--line:#e4e7ec;--acc:#2563eb;--bad:#dc2626;--ok:#16a34a}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1318;--fg:#e6e8eb;--mut:#8b94a1;--line:#222a33;--acc:#60a5fa;--bad:#f87171;--ok:#4ade80}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:16px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+h1{font-size:18px;margin:0}
+nav{display:flex;gap:4px;flex-wrap:wrap}
+nav button,button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+main{padding:16px;max-width:1100px;margin:auto}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.card{border:1px solid var(--line);border-radius:8px;padding:12px}
+.card b{display:block;font-size:24px}.card span,.mut{color:var(--mut)}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);word-break:break-all}
+th{color:var(--mut);font-weight:500}
+.blocked{color:var(--bad)}.cached,.local{color:var(--ok)}
+input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
+form{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+canvas{width:100%;height:120px;margin-bottom:16px}
+</style>
+</head>
+<body>
+<header>
+  <h1>holed</h1>
+  <nav id="nav"></nav>
+  <span style="flex:1"></span>
+  <span id="blk"></span>
+</header>
+<main id="main"></main>
+<script>
+const tabs = {
+  Dashboard: dashboard, Queries: queries,
+  Adlists: crud('adlists', ['address','comment'], ['id','address','number','status','comment']),
+  Domains: crud('domains', ['domain','type','comment'], ['id','type','domain','comment'],
+    {type:'<select name=type><option value=0>allow<option value=1 selected>deny<option value=2>regex allow<option value=3>regex deny</select>'}),
+  'Local DNS': crud('records', ['name','type','value','ttl'], ['id','name','type','value','ttl'],
+    {type:'<select name=type><option>A<option>AAAA<option>CNAME<option>PTR</select>'}),
+  Conditional: crud('conditional', ['match','server'], ['id','match','server']),
+};
+const $ = s => document.querySelector(s), main = $('#main');
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let timer;
+
+async function api(path, method = 'GET', body) {
+  const t = localStorage.getItem('holed-token');
+  const r = await fetch('/api/' + path, {method, headers: {'Content-Type':'application/json', ...(t ? {Authorization:'Bearer ' + t} : {})}, body: body && JSON.stringify(body)});
+  if (r.status === 401) { const k = prompt('API token'); if (k) { localStorage.setItem('holed-token', k); return api(path, method, body); } }
+  if (r.status === 204) return null;
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function show(name) {
+  clearInterval(timer);
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.textContent === name));
+  tabs[name]().catch(e => main.innerHTML = '<p class=blocked>' + esc(e.message) + '</p>');
+}
+$('#nav').innerHTML = Object.keys(tabs).map(n => `<button>${n}</button>`).join('');
+$('#nav').onclick = e => e.target.tagName === 'BUTTON' && show(e.target.textContent);
+
+async function blocking() {
+  const {enabled} = await api('blocking');
+  $('#blk').innerHTML = `${enabled ? 'Blocking on' : '<span class=blocked>Blocking off</span>'} <button id=tg>${enabled ? 'Disable 5m' : 'Enable'}</button>`;
+  $('#tg').onclick = async () => { await api('blocking', 'POST', enabled ? {enabled:false, seconds:300} : {enabled:true}); blocking(); };
+}
+
+const rows = (list, f) => list.length ? list.map(f).join('') : '<tr><td class=mut>none</td></tr>';
+
+async function dashboard() {
+  const draw = async () => {
+    const s = await api('stats');
+    const pct = s.total ? (100 * s.blocked / s.total).toFixed(1) : 0;
+    main.innerHTML = `
+    <div class=cards>
+      <div class=card><span>Queries (24h)</span><b>${s.total}</b></div>
+      <div class=card><span>Blocked</span><b class=blocked>${s.blocked}</b></div>
+      <div class=card><span>Blocked %</span><b>${pct}%</b></div>
+      <div class=card><span>Cached</span><b>${s.by_status.cached || 0}</b></div>
+    </div>
+    <canvas id=cv></canvas>
+    <div class=grid2>
+      <div><h3>Top domains</h3><table>${rows(s.top_domains, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
+      <div><h3>Top blocked</h3><table>${rows(s.top_blocked, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
+      <div><h3>Top clients</h3><table>${rows(s.top_clients, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
+      <div><h3>Gravity</h3><button id=gu>Update gravity</button> <span id=gs class=mut></span></div>
+    </div>`;
+    chart($('#cv'), s.timeline);
+    $('#gu').onclick = async () => { await api('gravity', 'POST', {}); $('#gs').textContent = 'running…'; };
+    const g = await api('gravity'); if (g.last) $('#gs').textContent = g.last;
+  };
+  await draw(); blocking();
+  timer = setInterval(draw, 15000);
+}
+
+function chart(cv, tl) {
+  const w = cv.width = cv.clientWidth * devicePixelRatio, h = cv.height = 120 * devicePixelRatio, c = cv.getContext('2d');
+  const max = Math.max(1, ...tl.map(b => b.total)), bw = w / Math.max(tl.length, 1);
+  const css = getComputedStyle(document.body);
+  tl.forEach((b, i) => {
+    const th = h * b.total / max, bh = h * b.blocked / max;
+    c.fillStyle = css.getPropertyValue('--acc'); c.fillRect(i * bw + 1, h - th, bw - 2, th - bh);
+    c.fillStyle = css.getPropertyValue('--bad'); c.fillRect(i * bw + 1, h - bh, bw - 2, bh);
+  });
+}
+
+async function queries() {
+  main.innerHTML = `<form id=f><input name=domain placeholder="domain contains"><input name=client placeholder="client ip">
+    <select name=status><option value=0>any<option value=1>forwarded<option value=2>cached<option value=3>blocked<option value=4>local<option value=5>failed</select>
+    <button>Filter</button></form><table id=t></table>`;
+  const draw = async () => {
+    const p = new URLSearchParams(new FormData($('#f'))); p.set('limit', 200);
+    const es = await api('queries?' + p);
+    $('#t').innerHTML = '<tr><th>Time<th>Client<th>Domain<th>Type<th>Status<th>ms' + rows(es, e =>
+      `<tr><td>${new Date(e.ts).toLocaleTimeString()}<td>${esc(e.client)}<td>${esc(e.domain)}<td>${e.qtype}<td class=${e.status_name}>${e.status_name}<td>${e.reply_ms.toFixed(1)}`);
+  };
+  $('#f').onsubmit = e => { e.preventDefault(); draw(); };
+  await draw(); blocking();
+  timer = setInterval(draw, 5000);
+}
+
+function crud(res, fields, cols, inputs = {}) {
+  return async () => {
+    const draw = async () => {
+      const items = await api(res);
+      $('#t').innerHTML = '<tr>' + cols.map(c => `<th>${c}`).join('') + '<th>on<th>' + rows(items, i =>
+        '<tr>' + cols.map(c => `<td>${esc(i[c])}`).join('') +
+        `<td><input type=checkbox data-id=${i.id} ${i.enabled ? 'checked' : ''}><td><button data-del=${i.id}>×</button>`);
+    };
+    main.innerHTML = `<form id=f>${fields.map(f => inputs[f] || `<input name=${f} placeholder=${f}>`).join('')}<button>Add</button></form><p id=err class=blocked></p><table id=t></table>`;
+    $('#f').onsubmit = async e => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target));
+      for (const k of ['type','ttl']) if (k in d && /^\d+$/.test(d[k])) d[k] = +d[k];
+      try { await api(res, 'POST', d); e.target.reset(); $('#err').textContent = ''; draw(); } catch (x) { $('#err').textContent = x.message; }
+    };
+    $('#t').onclick = async e => {
+      if (e.target.dataset.del) { await api(`${res}/${e.target.dataset.del}`, 'DELETE'); draw(); }
+    };
+    $('#t').onchange = e => api(`${res}/${e.target.dataset.id}`, 'PATCH', {enabled: e.target.checked});
+    await draw(); blocking();
+  };
+}
+show('Dashboard');
+</script>
+</body>
+</html>

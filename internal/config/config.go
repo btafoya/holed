@@ -19,6 +19,7 @@ type Config struct {
 	Blocking Blocking `toml:"blocking"`
 	Storage  Storage  `toml:"storage"`
 	API      API      `toml:"api"`
+	TLS      TLS      `toml:"tls"`
 }
 
 type Log struct {
@@ -60,6 +61,17 @@ type Storage struct {
 
 type API struct {
 	Listen string `toml:"listen"`
+	// Token, if set, is required as "Authorization: Bearer <token>" on /api.
+	Token string `toml:"token"`
+}
+
+// TLS configures the encrypted DNS listeners. DoT and DoH are host:port
+// addresses; leave empty to disable. Cert and Key are required if either is set.
+type TLS struct {
+	Cert string `toml:"cert"`
+	Key  string `toml:"key"`
+	DoT  string `toml:"dot"` // DNS over TLS, e.g. ":853"
+	DoH  string `toml:"doh"` // DNS over HTTPS at /dns-query, e.g. ":443"
 }
 
 // Default returns the built-in defaults.
@@ -158,6 +170,17 @@ func (c Config) Validate() error {
 	if c.API.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.API.Listen); err != nil {
 			add("api.listen %q: %v", c.API.Listen, err)
+		}
+	}
+	for _, l := range []string{c.TLS.DoT, c.TLS.DoH} {
+		if l == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(l); err != nil {
+			add("tls listen %q: %v", l, err)
+		}
+		if c.TLS.Cert == "" || c.TLS.Key == "" {
+			add("tls.cert and tls.key required for dot/doh")
 		}
 	}
 	if len(errs) > 0 {

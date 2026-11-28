@@ -29,7 +29,7 @@ type Handler struct {
 	Block    Blocker
 	Log      *slog.Logger
 	Queries  *querylog.Logger // nil disables query logging
-	Timeout  time.Duration // overall per-query deadline; default 5s
+	Timeout  time.Duration    // overall per-query deadline; default 5s
 }
 
 func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
