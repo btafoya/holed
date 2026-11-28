@@ -1,0 +1,94 @@
+package store
+
+// GravityMigrations follows Pi-hole's gravity.db table layout (names and
+// core columns) so existing gravity databases remain readable. Verify against
+// pi-hole/FTL before relying on column-level compatibility.
+var GravityMigrations = []string{`
+CREATE TABLE "group" (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  name TEXT UNIQUE NOT NULL,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  date_modified INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  description TEXT
+);
+INSERT INTO "group" (id, enabled, name, description) VALUES (0, 1, 'Default', 'The default group');
+
+CREATE TABLE adlist (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  address TEXT UNIQUE NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  date_modified INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  comment TEXT,
+  date_updated INTEGER,
+  number INTEGER NOT NULL DEFAULT 0,
+  invalid_domains INTEGER NOT NULL DEFAULT 0,
+  status INTEGER NOT NULL DEFAULT 0,
+  type INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE adlist_by_group (
+  adlist_id INTEGER NOT NULL REFERENCES adlist(id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL REFERENCES "group"(id) ON DELETE CASCADE,
+  PRIMARY KEY (adlist_id, group_id)
+);
+
+-- type: 0 exact allow, 1 exact deny, 2 regex allow, 3 regex deny
+CREATE TABLE domainlist (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type INTEGER NOT NULL DEFAULT 0,
+  domain TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  date_modified INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  comment TEXT,
+  UNIQUE (domain, type)
+);
+
+CREATE TABLE domainlist_by_group (
+  domainlist_id INTEGER NOT NULL REFERENCES domainlist(id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL REFERENCES "group"(id) ON DELETE CASCADE,
+  PRIMARY KEY (domainlist_id, group_id)
+);
+
+CREATE TABLE client (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ip TEXT NOT NULL UNIQUE,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  date_modified INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+  comment TEXT
+);
+
+CREATE TABLE client_by_group (
+  client_id INTEGER NOT NULL REFERENCES client(id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL REFERENCES "group"(id) ON DELETE CASCADE,
+  PRIMARY KEY (client_id, group_id)
+);
+
+CREATE TABLE gravity (
+  domain TEXT NOT NULL,
+  adlist_id INTEGER NOT NULL REFERENCES adlist(id) ON DELETE CASCADE,
+  PRIMARY KEY (domain, adlist_id)
+);
+`}
+
+// QueriesMigrations is holed's own query-log schema (clean design).
+var QueriesMigrations = []string{`
+CREATE TABLE queries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,            -- unix milliseconds
+  client TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  qtype INTEGER NOT NULL,
+  status INTEGER NOT NULL,        -- forwarded/cached/blocked-*/...
+  reply_type INTEGER NOT NULL DEFAULT 0,
+  rcode INTEGER NOT NULL DEFAULT 0,
+  upstream TEXT,
+  reply_ms REAL,
+  list_id INTEGER
+);
+CREATE INDEX queries_ts ON queries(ts);
+CREATE INDEX queries_domain ON queries(domain);
+CREATE INDEX queries_client ON queries(client);
+`}

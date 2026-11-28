@@ -1,0 +1,6 @@
+/holed
+/bin/
+*.db
+*.db-wal
+*.db-shm
+/web/node_modules/
