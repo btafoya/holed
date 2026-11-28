@@ -71,6 +71,19 @@ CREATE TABLE gravity (
   adlist_id INTEGER NOT NULL REFERENCES adlist(id) ON DELETE CASCADE,
   PRIMARY KEY (domain, adlist_id)
 );
+`, `
+-- Allowlist adlists (adlist.type != 0): domains here exempt matching gravity
+-- entries, mirroring Pi-hole's antigravity table.
+CREATE TABLE antigravity (
+  domain TEXT NOT NULL,
+  adlist_id INTEGER NOT NULL REFERENCES adlist(id) ON DELETE CASCADE,
+  PRIMARY KEY (domain, adlist_id)
+);
+
+CREATE TABLE info (
+  property TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `}
 
 // QueriesMigrations is holed's own query-log schema (clean design).

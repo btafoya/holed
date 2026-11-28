@@ -13,25 +13,36 @@ import (
 // adlist.status values written by Update.
 const (
 	StatusOK          = 1 // downloaded and parsed
+	StatusUnchanged   = 2 // reserved: upstream unchanged (needs ETag support)
 	StatusStale       = 3 // download failed; previous rows kept
 	StatusUnavailable = 4 // download failed; nothing cached
+
+	// Adlist types: 0 is a blocklist (gravity); any other value is an
+	// allowlist whose domains go to antigravity.
+	TypeBlock = 0
+	TypeAllow = 1
 )
 
 // Result summarises an Update run.
 type Result struct {
 	Lists   int
 	Failed  int
-	Domains int // rows written this run
+	Domains int // rows written this run (gravity + antigravity)
 }
 
 // AddAdlist registers a blocklist in the Default group (id 0).
 func AddAdlist(ctx context.Context, db *sql.DB, address, comment string) (int64, error) {
+	return AddAdlistType(ctx, db, address, comment, TypeBlock)
+}
+
+// AddAdlistType is AddAdlist with an explicit adlist type.
+func AddAdlistType(ctx context.Context, db *sql.DB, address, comment string, typ int) (int64, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO adlist(address, comment) VALUES (?, ?)`, address, comment)
+	res, err := tx.ExecContext(ctx, `INSERT INTO adlist(address, comment, type) VALUES (?, ?, ?)`, address, comment, typ)
 	if err != nil {
 		return 0, err
 	}
@@ -44,6 +55,7 @@ func AddAdlist(ctx context.Context, db *sql.DB, address, comment string) (int64,
 
 type listResult struct {
 	id      int64
+	typ     int
 	address string
 	domains []string // sorted, deduplicated
 	invalid int
@@ -57,15 +69,16 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 	type src struct {
 		id   int64
 		addr string
+		typ  int
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id, address FROM adlist WHERE enabled = 1 ORDER BY id`)
+	rows, err := db.QueryContext(ctx, `SELECT id, address, type FROM adlist WHERE enabled = 1 ORDER BY id`)
 	if err != nil {
 		return res, err
 	}
 	var srcs []src
 	for rows.Next() {
 		var s src
-		if err := rows.Scan(&s.id, &s.addr); err != nil {
+		if err := rows.Scan(&s.id, &s.addr, &s.typ); err != nil {
 			rows.Close()
 			return res, err
 		}
@@ -88,6 +101,7 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			r := fetchOne(ctx, f, s.id, s.addr)
+			r.typ = s.typ
 			select {
 			case out <- r:
 			case <-ctx.Done():
@@ -101,11 +115,16 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 		return res, err
 	}
 	defer tx.Rollback()
-	ins, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO gravity(domain, adlist_id) VALUES (?, ?)`)
+	insG, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO gravity(domain, adlist_id) VALUES (?, ?)`)
 	if err != nil {
 		return res, err
 	}
-	defer ins.Close()
+	defer insG.Close()
+	insA, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO antigravity(domain, adlist_id) VALUES (?, ?)`)
+	if err != nil {
+		return res, err
+	}
+	defer insA.Close()
 
 	now := time.Now().Unix()
 	for r := range out {
@@ -115,7 +134,7 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 				log.Warn("adlist download failed", "id", r.id, "address", r.address, "err", r.err)
 			}
 			var n int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM gravity WHERE adlist_id = ?`, r.id).Scan(&n); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+tableFor(r.typ)+` WHERE adlist_id = ?`, r.id).Scan(&n); err != nil {
 				return res, err
 			}
 			st := StatusUnavailable
@@ -127,8 +146,12 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 			}
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM gravity WHERE adlist_id = ?`, r.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+tableFor(r.typ)+` WHERE adlist_id = ?`, r.id); err != nil {
 			return res, err
+		}
+		ins := insG
+		if r.typ != TypeBlock {
+			ins = insA
 		}
 		for _, d := range r.domains {
 			if _, err := ins.ExecContext(ctx, d, r.id); err != nil {
@@ -145,9 +168,26 @@ func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Resu
 	if err := ctx.Err(); err != nil {
 		return res, err
 	}
-	// Drop rows belonging to disabled lists.
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM gravity WHERE adlist_id NOT IN (SELECT id FROM adlist WHERE enabled = 1)`); err != nil {
+	// Drop rows belonging to disabled lists, then record info counts.
+	for _, tbl := range []string{"gravity", "antigravity"} {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM `+tbl+` WHERE adlist_id NOT IN (SELECT id FROM adlist WHERE enabled = 1)`); err != nil {
+			return res, err
+		}
+	}
+	for prop, q := range map[string]string{
+		"gravity_count":     `SELECT count(DISTINCT domain) FROM gravity`,
+		"antigravity_count": `SELECT count(DISTINCT domain) FROM antigravity`,
+	} {
+		var n int
+		if err := tx.QueryRowContext(ctx, q).Scan(&n); err != nil {
+			return res, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO info(property, value) VALUES (?, ?)`, prop, fmt.Sprint(n)); err != nil {
+			return res, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO info(property, value) VALUES ('updated', ?)`, fmt.Sprint(now)); err != nil {
 		return res, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -172,4 +212,11 @@ func fetchOne(ctx context.Context, f *Fetcher, id int64, addr string) listResult
 	slices.Sort(ds)
 	r.domains = slices.Compact(ds)
 	return r
+}
+
+func tableFor(typ int) string {
+	if typ == TypeBlock {
+		return "gravity"
+	}
+	return "antigravity"
 }

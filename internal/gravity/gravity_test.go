@@ -174,3 +174,34 @@ func buildForTest(ds []string) *Matcher {
 	}
 	return m
 }
+
+func TestAntigravityAndInfo(t *testing.T) {
+	dir := t.TempDir()
+	bl := filepath.Join(dir, "block.txt")
+	al := filepath.Join(dir, "allow.txt")
+	os.WriteFile(bl, []byte("ads.example.com\nok.example.com\n"), 0o600)
+	os.WriteFile(al, []byte("ok.example.com\n"), 0o600)
+	db, err := store.OpenGravity(filepath.Join(dir, "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	AddAdlist(ctx, db, bl, "")
+	AddAdlistType(ctx, db, al, "", TypeAllow)
+	res, err := Update(ctx, db, nil, nil)
+	if err != nil || res.Domains != 3 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	g, _ := LoadMatcher(ctx, db)
+	a, _ := LoadAntigravity(ctx, db)
+	if g.Len() != 2 || a.Len() != 1 || a.Lookup("ok.example.com") == nil || a.Lookup("ads.example.com") != nil {
+		t.Fatalf("gravity=%d antigravity=%d", g.Len(), a.Len())
+	}
+	var gc, ac string
+	db.QueryRow(`SELECT value FROM info WHERE property='gravity_count'`).Scan(&gc)
+	db.QueryRow(`SELECT value FROM info WHERE property='antigravity_count'`).Scan(&ac)
+	if gc != "2" || ac != "1" {
+		t.Fatalf("info counts: %s %s", gc, ac)
+	}
+}

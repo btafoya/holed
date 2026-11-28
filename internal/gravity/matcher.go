@@ -26,8 +26,18 @@ type pair struct {
 
 // LoadMatcher builds a Matcher from enabled adlists in gravity.db.
 func LoadMatcher(ctx context.Context, db *sql.DB) (*Matcher, error) {
+	return loadMatcher(ctx, db, "gravity")
+}
+
+// LoadAntigravity builds a Matcher from enabled allowlist adlists. A domain
+// present here must not be blocked by a gravity match.
+func LoadAntigravity(ctx context.Context, db *sql.DB) (*Matcher, error) {
+	return loadMatcher(ctx, db, "antigravity")
+}
+
+func loadMatcher(ctx context.Context, db *sql.DB, table string) (*Matcher, error) {
 	rows, err := db.QueryContext(ctx,
-		`SELECT g.domain, g.adlist_id FROM gravity g JOIN adlist a ON a.id = g.adlist_id WHERE a.enabled = 1`)
+		`SELECT g.domain, g.adlist_id FROM `+table+` g JOIN adlist a ON a.id = g.adlist_id WHERE a.enabled = 1`)
 	if err != nil {
 		return nil, err
 	}
