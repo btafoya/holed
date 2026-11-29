@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -54,10 +55,15 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/gravity", a.updateGravity)
 
 	for name, r := range resources {
-		mux.HandleFunc("GET /api/"+name, a.list(r))
+		mux.HandleFunc("GET /api/"+name, a.list(name, r))
 		mux.HandleFunc("POST /api/"+name, a.create(r))
-		mux.HandleFunc("PATCH /api/"+name+"/{id}", a.toggle(r))
-		mux.HandleFunc("DELETE /api/"+name+"/{id}", a.remove(r))
+		if name != "clients" { // client has no enabled column
+			mux.HandleFunc("PATCH /api/"+name+"/{id}", a.toggle(r))
+		}
+		mux.HandleFunc("DELETE /api/"+name+"/{id}", a.remove(name, r))
+		if j, ok := junctions[name]; ok {
+			mux.HandleFunc("PUT /api/"+name+"/{id}/groups", a.setGroups(j))
+		}
 	}
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("/", http.FileServerFS(sub))
@@ -224,14 +230,102 @@ var resources = map[string]resource{
 	"records": {"local_record", func(ctx context.Context, a *API, in map[string]any) error {
 		return localdns.AddRecord(ctx, a.Gravity, str(in, "name"), str(in, "type"), str(in, "value"), num(in, "ttl"))
 	}},
+	"groups": {`"group"`, func(ctx context.Context, a *API, in map[string]any) error {
+		if strings.TrimSpace(str(in, "name")) == "" {
+			return errors.New("name required")
+		}
+		_, err := a.Gravity.ExecContext(ctx, `INSERT INTO "group"(name, description) VALUES (?, ?)`, strings.TrimSpace(str(in, "name")), str(in, "description"))
+		return err
+	}},
+	"clients": {"client", func(ctx context.Context, a *API, in map[string]any) error {
+		ip := strings.TrimSpace(str(in, "ip"))
+		if _, err := netip.ParsePrefix(ip); err != nil {
+			if _, err := netip.ParseAddr(ip); err != nil {
+				return errors.New("ip must be an address or CIDR")
+			}
+		}
+		groups := []any{0.0} // Default group unless told otherwise
+		if g, ok := in["groups"].([]any); ok {
+			groups = g
+		}
+		tx, err := a.Gravity.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		res, err := tx.ExecContext(ctx, `INSERT INTO client(ip, comment) VALUES (?, ?)`, ip, str(in, "comment"))
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		for _, g := range groups {
+			f, _ := g.(float64)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO client_by_group VALUES (?, ?)`, id, int(f)); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}},
 	"conditional": {"conditional_forward", func(ctx context.Context, a *API, in map[string]any) error {
 		return localdns.AddConditional(ctx, a.Gravity, str(in, "match"), str(in, "server"))
 	}},
 }
 
-func (a *API) list(r resource) http.HandlerFunc {
+// junctions maps a resource to its group-membership table and id column.
+var junctions = map[string][2]string{
+	"adlists": {"adlist_by_group", "adlist_id"},
+	"domains": {"domainlist_by_group", "domainlist_id"},
+	"clients": {"client_by_group", "client_id"},
+}
+
+// listQueries overrides the default SELECT for resources that show more.
+var listQueries = map[string]string{
+	"clients": `SELECT c.*, COALESCE((SELECT group_concat(group_id) FROM client_by_group WHERE client_id = c.id), '') AS groups FROM client c ORDER BY id`,
+}
+
+// setGroups replaces a row's group memberships: PUT {"groups":[0,2]}.
+func (a *API) setGroups(j [2]string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		rows, err := a.Gravity.QueryContext(req.Context(), `SELECT * FROM `+r.table+` ORDER BY id`)
+		var in struct {
+			Groups []int `json:"groups"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		tx, err := a.Gravity.BeginTx(req.Context(), nil)
+		if err != nil {
+			fail(w, 500, err)
+			return
+		}
+		defer tx.Rollback()
+		id := req.PathValue("id")
+		if _, err := tx.Exec(`DELETE FROM `+j[0]+` WHERE `+j[1]+` = ?`, id); err != nil {
+			fail(w, 500, err)
+			return
+		}
+		for _, g := range in.Groups {
+			if _, err := tx.Exec(`INSERT INTO `+j[0]+`(`+j[1]+`, group_id) VALUES (?, ?)`, id, g); err != nil {
+				fail(w, 400, err) // unknown group id violates the foreign key
+				return
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			fail(w, 500, err)
+			return
+		}
+		a.Reload()
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	}
+}
+
+func (a *API) list(name string, r resource) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		q := listQueries[name]
+		if q == "" {
+			q = `SELECT * FROM ` + r.table + ` ORDER BY id`
+		}
+		rows, err := a.Gravity.QueryContext(req.Context(), q)
 		if err != nil {
 			fail(w, 500, err)
 			return
@@ -296,8 +390,12 @@ func (a *API) toggle(r resource) http.HandlerFunc {
 	}
 }
 
-func (a *API) remove(r resource) http.HandlerFunc {
+func (a *API) remove(name string, r resource) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
+		if name == "groups" && req.PathValue("id") == "0" {
+			fail(w, 400, errors.New("the Default group cannot be deleted"))
+			return
+		}
 		if _, err := a.Gravity.ExecContext(req.Context(), `DELETE FROM `+r.table+` WHERE id=?`, req.PathValue("id")); err != nil {
 			fail(w, 500, err)
 			return

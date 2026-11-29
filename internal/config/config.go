@@ -39,14 +39,16 @@ type DNS struct {
 	BogusPriv bool `toml:"bogus_priv"`
 	// DNSSEC validates answers (AD bit set when secure, SERVFAIL when bogus).
 	// With mode "forward" the upstreams must be DNSSEC-aware.
-	DNSSEC bool  `toml:"dnssec"`
-	Cache  Cache `toml:"cache"`
+	DNSSEC bool `toml:"dnssec"`
+	// RecursiveIPv6 lets the recursive resolver contact name servers over IPv6.
+	RecursiveIPv6 bool  `toml:"recursive_ipv6"`
+	Cache         Cache `toml:"cache"`
 }
 
 type Cache struct {
-	Size   int           `toml:"size"`
-	MinTTL time.Duration `toml:"min_ttl"`
-	MaxTTL time.Duration `toml:"max_ttl"`
+	Size   int      `toml:"size"`
+	MinTTL Duration `toml:"min_ttl"`
+	MaxTTL Duration `toml:"max_ttl"`
 }
 
 type Blocking struct {
@@ -57,9 +59,9 @@ type Blocking struct {
 }
 
 type Storage struct {
-	GravityDB string        `toml:"gravity_db"`
-	QueriesDB string        `toml:"queries_db"`
-	Retention time.Duration `toml:"retention"`
+	GravityDB string   `toml:"gravity_db"`
+	QueriesDB string   `toml:"queries_db"`
+	Retention Duration `toml:"retention"`
 }
 
 type API struct {
@@ -86,13 +88,13 @@ func Default() Config {
 			Upstreams: []string{"1.1.1.1:53", "9.9.9.9:53"},
 			Mode:      "forward",
 			BogusPriv: true,
-			Cache:     Cache{Size: 10000, MinTTL: 0, MaxTTL: 24 * time.Hour},
+			Cache:     Cache{Size: 10000, MinTTL: 0, MaxTTL: Duration(24 * time.Hour)},
 		},
 		Blocking: Blocking{Enabled: true, Mode: "null", IPv4: "0.0.0.0", IPv6: "::"},
 		Storage: Storage{
 			GravityDB: "gravity.db",
 			QueriesDB: "queries.db",
-			Retention: 91 * 24 * time.Hour,
+			Retention: Duration(91 * 24 * time.Hour),
 		},
 		API: API{Listen: "127.0.0.1:8080"},
 	}
@@ -201,4 +203,13 @@ func (c Config) NewLogger() *slog.Logger {
 		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
 	}
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
+// Duration is a time.Duration that TOML can set from a string such as "24h".
+type Duration time.Duration
+
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(string(b))
+	*d = Duration(v)
+	return err
 }

@@ -34,6 +34,7 @@ type Recursive struct {
 	Roots   []string      // host:port; default RootHints
 	Port    string        // port for name servers found via glue; default "53"
 	Timeout time.Duration // per-server; default 2s
+	IPv6    bool          // also use AAAA glue for name servers (host needs working IPv6)
 
 	mu    sync.Mutex
 	cuts  map[string]cut // zone -> servers, learned from referrals
@@ -183,7 +184,10 @@ func (r *Recursive) addrs(ctx context.Context, resp *dns.Msg, targets []string, 
 		case *dns.A:
 			ip = v.A
 		case *dns.AAAA:
-			continue // ponytail: IPv4 only until the host is known to have v6
+			if !r.IPv6 {
+				continue
+			}
+			ip = v.AAAA
 		}
 		if ip != nil {
 			out = append(out, net.JoinHostPort(ip.String(), port))

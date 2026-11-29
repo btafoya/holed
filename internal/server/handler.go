@@ -7,9 +7,12 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/filter"
@@ -29,7 +32,8 @@ type Handler struct {
 	Block    Blocker
 	Log      *slog.Logger
 	Queries  *querylog.Logger // nil disables query logging
-	Timeout  time.Duration    // overall per-query deadline; default 5s
+	Timeout  time.Duration    // overall per-query deadline; default 10s
+	flight   singleflight.Group
 }
 
 func (h *Handler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
@@ -89,8 +93,7 @@ func (h *Handler) handle(client netip.Addr, r *dns.Msg) (*dns.Msg, outcome) {
 	}
 
 	if ans, ok := h.Local.Lookup(r.Question[0]); ok {
-		m := h.localReply(client, r, ans)
-		return m, outcome{status: querylog.Local}
+		return h.localReply(client, r, ans)
 	}
 
 	dec := h.Filter.Decide(client, r.Question[0].Name)
@@ -141,49 +144,60 @@ func (h *Handler) lookup(r *dns.Msg) (resp *dns.Msg, cached bool, err error) {
 	}
 	timeout := h.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = 10 * time.Second // cold recursive+DNSSEC walks can take several seconds
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	resp, err = h.Resolver.Resolve(ctx, r)
+	// Identical concurrent misses share one resolution.
+	key := strings.ToLower(r.Question[0].Name) + "|" + strconv.Itoa(int(r.Question[0].Qtype))
+	if o := r.IsEdns0(); o != nil && o.Do() {
+		key += "|do"
+	}
+	v, err, _ := h.flight.Do(key, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		resp, err := h.Resolver.Resolve(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			return nil, errors.New("empty response")
+		}
+		h.Cache.Put(r, resp) // stores a copy; the real answer is cached unfiltered
+		return resp, nil
+	})
 	if err != nil {
 		return nil, false, err
 	}
-	if resp == nil {
-		return nil, false, errors.New("empty response")
-	}
-	h.Cache.Put(r, resp) // stores a copy; the real answer is cached unfiltered
-	return resp, false, nil
+	return v.(*dns.Msg).Copy(), false, nil
 }
 
 // localReply builds the authoritative reply for a local answer, resolving
 // the target of a local CNAME that points outside the local zone.
-func (h *Handler) localReply(client netip.Addr, r *dns.Msg, ans localdns.Answer) *dns.Msg {
+func (h *Handler) localReply(client netip.Addr, r *dns.Msg, ans localdns.Answer) (*dns.Msg, outcome) {
 	m := new(dns.Msg)
 	m.SetReply(r)
 	m.Authoritative = true
 	m.RecursionAvailable = true
 	m.Answer = ans.RRs
 	if ans.Chase == "" {
-		return m
+		return m, outcome{status: querylog.Local}
 	}
-	if h.Filter.Decide(client, ans.Chase).Blocked {
-		return h.Block.Reply(r)
+	if d := h.Filter.Decide(client, ans.Chase); d.Blocked {
+		return h.Block.Reply(r), outcome{querylog.Blocked, d.Reason, d.ID}
 	}
 	q2 := new(dns.Msg)
 	q2.SetQuestion(dns.Fqdn(ans.Chase), r.Question[0].Qtype)
 	q2.RecursionDesired = true
 	resp, _, err := h.lookup(q2)
 	if err != nil {
-		return reply(r, dns.RcodeServerFailure)
+		return reply(r, dns.RcodeServerFailure), outcome{status: querylog.Failed}
 	}
 	for _, rr := range resp.Answer {
 		if cn, ok := rr.(*dns.CNAME); ok && h.Filter.Decide(client, cn.Target).Blocked {
-			return h.Block.Reply(r)
+			return h.Block.Reply(r), outcome{querylog.Blocked, filter.ReasonCNAME, 0}
 		}
 	}
 	m.Authoritative = false
 	m.Answer = append(m.Answer, resp.Answer...)
 	m.Rcode = resp.Rcode
-	return m
+	return m, outcome{status: querylog.Local}
 }

@@ -44,6 +44,8 @@ const tabs = {
     {type:'<select name=type><option value=0>allow<option value=1 selected>deny<option value=2>regex allow<option value=3>regex deny</select>'}),
   'Local DNS': crud('records', ['name','type','value','ttl'], ['id','name','type','value','ttl'],
     {type:'<select name=type><option>A<option>AAAA<option>CNAME<option>PTR</select>'}),
+  Groups: crud('groups', ['name','description'], ['id','name','description']),
+  Clients: crud('clients', ['ip','groups','comment'], ['id','ip','groups','comment']),
   Conditional: crud('conditional', ['match','server'], ['id','match','server']),
 };
 const $ = s => document.querySelector(s), main = $('#main');
@@ -134,12 +136,14 @@ function crud(res, fields, cols, inputs = {}) {
       const items = await api(res);
       $('#t').innerHTML = '<tr>' + cols.map(c => `<th>${c}`).join('') + '<th>on<th>' + rows(items, i =>
         '<tr>' + cols.map(c => `<td>${esc(i[c])}`).join('') +
-        `<td><input type=checkbox data-id=${i.id} ${i.enabled ? 'checked' : ''}><td><button data-del=${i.id}>×</button>`);
+        `<td>${'enabled' in i ? `<input type=checkbox data-id=${i.id} ${i.enabled ? 'checked' : ''}>` : ''}<td><button data-del=${i.id}>×</button>`);
     };
     main.innerHTML = `<form id=f>${fields.map(f => inputs[f] || `<input name=${f} placeholder=${f}>`).join('')}<button>Add</button></form><p id=err class=blocked></p><table id=t></table>`;
     $('#f').onsubmit = async e => {
       e.preventDefault();
       const d = Object.fromEntries(new FormData(e.target));
+      if ('groups' in d) d.groups = d.groups.split(',').map(s => s.trim()).filter(Boolean).map(Number); // blank = Default
+      if (res === 'clients' && !d.groups.length) delete d.groups;
       for (const k of ['type','ttl']) if (k in d && /^\d+$/.test(d[k])) d[k] = +d[k];
       try { await api(res, 'POST', d); e.target.reset(); $('#err').textContent = ''; draw(); } catch (x) { $('#err').textContent = x.message; }
     };

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultsValid(t *testing.T) {
@@ -40,5 +41,15 @@ func TestInvalid(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "config") {
 			t.Errorf("%s: odd error %v", name, err)
 		}
+	}
+}
+
+func TestExampleConfigParses(t *testing.T) {
+	c, err := Load("../../packaging/holed.example.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(c.Storage.Retention) != 91*24*time.Hour || time.Duration(c.DNS.Cache.MaxTTL) != 24*time.Hour {
+		t.Fatalf("durations not parsed: %+v", c)
 	}
 }

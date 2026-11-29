@@ -111,3 +111,30 @@ func TestCRUDAndBlocking(t *testing.T) {
 		t.Fatal("queries")
 	}
 }
+
+func TestGroupsAndClients(t *testing.T) {
+	s, _ := setup(t, "")
+	if r, b := do(t, "POST", s.URL+"/api/groups", "", `{"name":"kids"}`); r.StatusCode != 201 {
+		t.Fatalf("group: %d %s", r.StatusCode, b)
+	}
+	if r, _ := do(t, "DELETE", s.URL+"/api/groups/0", "", ""); r.StatusCode != 400 {
+		t.Fatalf("default group deleted: %d", r.StatusCode)
+	}
+	if r, b := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"10.0.0.0/24","groups":[1]}`); r.StatusCode != 201 {
+		t.Fatalf("client: %d %s", r.StatusCode, b)
+	}
+	if r, _ := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"nope"}`); r.StatusCode != 400 {
+		t.Fatalf("bad ip: %d", r.StatusCode)
+	}
+	if r, b := do(t, "PUT", s.URL+"/api/clients/1/groups", "", `{"groups":[0,1]}`); r.StatusCode != 200 {
+		t.Fatalf("put groups: %d %s", r.StatusCode, b)
+	}
+	if r, _ := do(t, "PUT", s.URL+"/api/clients/1/groups", "", `{"groups":[99]}`); r.StatusCode != 400 {
+		t.Fatalf("unknown group accepted: %d", r.StatusCode)
+	}
+	_, b := do(t, "GET", s.URL+"/api/clients", "", "")
+	var rows []map[string]any
+	if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 1 || rows[0]["groups"] != "0,1" {
+		t.Fatalf("clients: %s", b)
+	}
+}

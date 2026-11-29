@@ -44,5 +44,8 @@ doh = ":443"
 and `GET|POST /api/{adlists,domains,records,conditional}` with
 `PATCH|DELETE /api/<name>/{id}`. Writes must be `application/json`.
 
-Not implemented: group/client management endpoints (edit `gravity.db` directly),
-IPv6 root/NS addresses, per-client DNSSEC policy.
+`/api/groups`, `/api/clients` and `PUT /api/{adlists,domains,clients}/{id}/groups` (`{"groups":[0,1]}`) manage groups.
+Sample config and systemd unit: `packaging/`. SIGHUP also reloads the TLS certificate.
+
+Not implemented:
+IPv6 root hints, per-client DNSSEC policy, reload of upstreams/listeners without restart.

@@ -1,0 +1,41 @@
+# Copy to /etc/holed/holed.toml. Every key is optional; these are the defaults
+# unless marked otherwise.
+
+[log]
+level = "info"      # debug | info | warn | error
+format = "text"     # text | json
+
+[dns]
+listen = [":53"]
+mode = "forward"    # forward | recursive | hybrid (recursive, forwarders as fallback)
+upstreams = ["1.1.1.1:53", "9.9.9.9:53"]
+dnssec = false      # validate; with mode=forward the upstreams must be DNSSEC-aware
+recursive_ipv6 = false
+bogus_priv = true
+hosts_files = []    # e.g. ["/etc/hosts"]
+
+[dns.cache]
+size = 10000
+min_ttl = "0s"
+max_ttl = "24h"
+
+[blocking]
+enabled = true
+mode = "null"       # null | nxdomain | nodata | ip | refused
+ipv4 = "0.0.0.0"
+ipv6 = "::"
+
+[storage]
+gravity_db = "/var/lib/holed/gravity.db"
+queries_db = "/var/lib/holed/queries.db"
+retention = "2184h" # 91 days
+
+[api]
+listen = "127.0.0.1:8080"   # "" disables API and web UI
+token = ""                  # set this before binding to anything but localhost
+
+# [tls]                     # enables DoT / DoH; SIGHUP reloads the certificate
+# cert = "/etc/holed/cert.pem"
+# key = "/etc/holed/key.pem"
+# dot = ":853"
+# doh = ":443"

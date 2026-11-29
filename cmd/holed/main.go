@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -128,9 +129,9 @@ func run() error {
 	case "forward":
 		upstream = &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}
 	case "recursive":
-		upstream = &resolver.Recursive{}
+		upstream = &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}
 	case "hybrid": // recursive first, forwarders if it fails
-		upstream = resolver.Hybrid{Primary: &resolver.Recursive{}, Fallback: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}}
+		upstream = resolver.Hybrid{Primary: &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}, Fallback: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}}
 	}
 	if cfg.DNS.DNSSEC {
 		upstream = &resolver.Validator{Inner: upstream}
@@ -160,7 +161,7 @@ func run() error {
 		Resolver: cond,
 		Local:    zone,
 		Cache: cache.New(cache.Config{
-			Size: cfg.DNS.Cache.Size, MinTTL: cfg.DNS.Cache.MinTTL, MaxTTL: cfg.DNS.Cache.MaxTTL,
+			Size: cfg.DNS.Cache.Size, MinTTL: time.Duration(cfg.DNS.Cache.MinTTL), MaxTTL: time.Duration(cfg.DNS.Cache.MaxTTL),
 		}),
 		Filter: flt,
 		Block:  blocker(cfg),
@@ -173,12 +174,23 @@ func run() error {
 		}
 	}
 
-	if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.TLS.Cert, cfg.TLS.Key)
+	var tlsCert atomic.Pointer[tls.Certificate]
+	loadCert := func() error { // re-run on SIGHUP so renewed certs apply without a restart
+		c, err := tls.LoadX509KeyPair(cfg.TLS.Cert, cfg.TLS.Key)
 		if err != nil {
+			return err
+		}
+		tlsCert.Store(&c)
+		return nil
+	}
+	if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
+		if err := loadCert(); err != nil {
 			return fmt.Errorf("tls: %w", err)
 		}
-		tc := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		tc := &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return tlsCert.Load(), nil },
+		}
 		if cfg.TLS.DoT != "" {
 			if _, err := srv.ListenDoT(cfg.TLS.DoT, tc); err != nil {
 				return err
@@ -208,7 +220,7 @@ func run() error {
 	}
 	go func() { // prune the query log hourly
 		for {
-			if n, err := querylog.Prune(ctx, qdb, cfg.Storage.Retention); err != nil && ctx.Err() == nil {
+			if n, err := querylog.Prune(ctx, qdb, time.Duration(cfg.Storage.Retention)); err != nil && ctx.Err() == nil {
 				log.Error("query log prune failed", "err", err)
 			} else if n > 0 {
 				log.Info("pruned query log", "rows", n)
@@ -228,6 +240,11 @@ func run() error {
 			case <-hup:
 				reload()
 				reloadLocal()
+				if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
+					if err := loadCert(); err != nil {
+						log.Error("tls reload failed; keeping previous certificate", "err", err)
+					}
+				}
 			case <-ctx.Done():
 				return
 			}
