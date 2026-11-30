@@ -41,6 +41,20 @@ func TestPositiveAndExpiry(t *testing.T) {
 	}
 }
 
+// A CD=1 answer is unvalidated and must not be served to a validating client.
+func TestCheckingDisabledIsSeparateKey(t *testing.T) {
+	c := New(Config{Size: 100})
+	cd := query("example.com", dns.TypeA)
+	cd.CheckingDisabled = true
+	c.Put(cd, answer(cd, 60))
+	if c.Get(query("example.com", dns.TypeA)) != nil {
+		t.Fatal("CD=1 entry served to CD=0 query")
+	}
+	if c.Get(cd) == nil {
+		t.Fatal("CD=1 entry not served to CD=1 query")
+	}
+}
+
 func TestNegativeCaching(t *testing.T) {
 	c := New(Config{Size: 100})
 	q := query("nx.example.com", dns.TypeA)

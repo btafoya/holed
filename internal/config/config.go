@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -47,8 +48,11 @@ type DNS struct {
 	// validation. More can be added at runtime (with an expiry) via the API.
 	DNSSECSkip []string `toml:"dnssec_skip"`
 	// RecursiveIPv6 lets the recursive resolver contact name servers over IPv6.
-	RecursiveIPv6 bool  `toml:"recursive_ipv6"`
-	Cache         Cache `toml:"cache"`
+	RecursiveIPv6 bool `toml:"recursive_ipv6"`
+	// AllowNets restricts which clients may query (CIDRs or addresses); others
+	// get REFUSED. Empty allows everyone: set it on any internet-reachable host.
+	AllowNets []string `toml:"allow_nets"`
+	Cache     Cache    `toml:"cache"`
 }
 
 type Cache struct {
@@ -192,9 +196,16 @@ func (c Config) Validate() error {
 	if c.Storage.GravityDB == "" || c.Storage.QueriesDB == "" {
 		add("storage paths must not be empty")
 	}
+	for _, n := range c.DNS.AllowNets {
+		if _, err := ParseNet(n); err != nil {
+			add("dns.allow_nets %q: not an address or CIDR", n)
+		}
+	}
 	if c.API.Listen != "" {
-		if _, _, err := net.SplitHostPort(c.API.Listen); err != nil {
+		if host, _, err := net.SplitHostPort(c.API.Listen); err != nil {
 			add("api.listen %q: %v", c.API.Listen, err)
+		} else if c.API.Token == "" && !loopbackHost(host) {
+			add("api.token required when api.listen %q is not loopback", c.API.Listen)
 		}
 	}
 	for _, l := range []string{c.TLS.DoT, c.TLS.DoH} {
@@ -212,6 +223,26 @@ func (c Config) Validate() error {
 		return fmt.Errorf("invalid config: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func loopbackHost(h string) bool {
+	if h == "localhost" {
+		return true
+	}
+	a, err := netip.ParseAddr(h)
+	return err == nil && a.IsLoopback()
+}
+
+// ParseNet parses a CIDR or a single address (as a host prefix).
+func ParseNet(s string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(s); err == nil {
+		return p, nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(a, a.BitLen()), nil
 }
 
 // NewLogger builds a slog.Logger from the log settings.

@@ -76,11 +76,14 @@ func keyOf(q *dns.Msg) (string, bool) {
 		return "", false
 	}
 	qq := q.Question[0]
-	do := "0"
+	do, cd := "0", "0"
 	if o := q.IsEdns0(); o != nil && o.Do() {
 		do = "1"
 	}
-	return strings.ToLower(qq.Name) + "|" + strconv.Itoa(int(qq.Qtype)) + "|" + strconv.Itoa(int(qq.Qclass)) + "|" + do, true
+	if q.CheckingDisabled { // unvalidated answers must never serve validating clients
+		cd = "1"
+	}
+	return strings.ToLower(qq.Name) + "|" + strconv.Itoa(int(qq.Qtype)) + "|" + strconv.Itoa(int(qq.Qclass)) + "|" + do + cd, true
 }
 
 func (c *Cache) shardFor(key string) *shard {

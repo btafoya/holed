@@ -119,6 +119,21 @@ func TestServfailWhenAllUpstreamsDown(t *testing.T) {
 	}
 }
 
+func TestAllowNets(t *testing.T) {
+	h := &Handler{Allow: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	q := new(dns.Msg)
+	q.SetQuestion("a.example.", dns.TypeA)
+	if r, _ := h.handle(netip.MustParseAddr("192.0.2.1"), q); r.Rcode != dns.RcodeRefused {
+		t.Fatalf("outside allow list: rcode %d, want REFUSED", r.Rcode)
+	}
+	if !h.allowed(netip.MustParseAddr("10.1.2.3")) {
+		t.Fatal("inside allow list refused")
+	}
+	if !(&Handler{}).allowed(netip.MustParseAddr("192.0.2.1")) {
+		t.Fatal("empty allow list must allow all")
+	}
+}
+
 func TestUnsupportedOpcode(t *testing.T) {
 	up, _ := startUpstream(t)
 	addr := startHoled(t, up)
@@ -260,6 +275,63 @@ func TestCNAMEInspection(t *testing.T) {
 		if r.Rcode != dns.RcodeNameError {
 			t.Fatalf("pass %d: CNAME to blocked target should be blocked, rcode=%d", i, r.Rcode)
 		}
+	}
+}
+
+type cnameResolver struct{}
+
+func (cnameResolver) Resolve(_ context.Context, r *dns.Msg) (*dns.Msg, error) {
+	m := new(dns.Msg)
+	m.SetReply(r)
+	m.Answer = []dns.RR{&dns.CNAME{
+		Hdr:    dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
+		Target: "tracker.example.net.",
+	}}
+	return m, nil
+}
+
+// An exempt client skips filtering, including CNAME-target inspection; others do not.
+func TestExemptClientSkipsFilterAndCNAME(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.OpenGravity(filepath.Join(dir, "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p := filepath.Join(dir, "l.txt")
+	os.WriteFile(p, []byte("tracker.example.net\n"), 0o600)
+	ctx := context.Background()
+	if _, err := gravity.AddAdlist(ctx, db, p, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO client(ip, enabled) VALUES ('10.0.0.5', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gravity.Update(ctx, db, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	flt := &filter.Filter{}
+	if _, err := flt.Reload(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{Resolver: cnameResolver{}, Filter: flt, Block: Blocker{Mode: "nxdomain"}}
+	q := new(dns.Msg)
+	q.SetQuestion("innocent.example.com.", dns.TypeA)
+	if r, _ := h.handle(netip.MustParseAddr("10.0.0.5"), q); r.Rcode != dns.RcodeNameError {
+		t.Fatalf("disabled exemption must still filter: want NXDOMAIN, got rcode %d", r.Rcode)
+	}
+	if _, err := db.Exec(`UPDATE client SET enabled = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flt.Reload(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	r, out := h.handle(netip.MustParseAddr("10.0.0.5"), q)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 || out.reason != filter.ReasonExempt {
+		t.Fatalf("exempt client should resolve the CNAME: rcode=%d answers=%d reason=%v", r.Rcode, len(r.Answer), out.reason)
+	}
+	if r, _ := h.handle(netip.MustParseAddr("10.0.0.6"), q); r.Rcode != dns.RcodeNameError {
+		t.Fatalf("other client must be filtered: rcode %d", r.Rcode)
 	}
 }
 

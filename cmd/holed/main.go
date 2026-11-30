@@ -194,6 +194,10 @@ func run() error {
 		DNSSEC:   cfg.DNS.DNSSEC,
 		NTA:      nta,
 	}
+	for _, n := range cfg.DNS.AllowNets { // validated by config.Load
+		p, _ := config.ParseNet(n)
+		h.Allow = append(h.Allow, p)
+	}
 	srv := server.New(h, log)
 	for _, addr := range cfg.DNS.Listen {
 		if _, err := srv.Listen(addr); err != nil {
@@ -285,7 +289,7 @@ func run() error {
 	reloadAll := func() { reload(); reloadLocal(); reloadNTA() }
 	if cfg.API.Listen != "" {
 		api := &api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Status: status, Token: cfg.API.Token}
-		hs := &http.Server{Addr: cfg.API.Listen, Handler: api.Handler()}
+		hs := &http.Server{Addr: cfg.API.Listen, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 		ln, err := net.Listen("tcp", cfg.API.Listen)
 		if err != nil {
 			return fmt.Errorf("api listen: %w", err)

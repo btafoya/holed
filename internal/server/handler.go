@@ -38,6 +38,8 @@ type Handler struct {
 	// NTA names are logged as skipped. Both only feed the query log.
 	DNSSEC bool
 	NTA    *resolver.NTA
+	// Allow limits clients to these prefixes; empty allows all.
+	Allow []netip.Prefix
 
 	flight  singleflight.Group
 	semOnce sync.Once
@@ -92,6 +94,9 @@ func (h *Handler) record(start time.Time, client netip.Addr, r, resp *dns.Msg, o
 	if h.Queries == nil || len(r.Question) != 1 {
 		return
 	}
+	if out.status == querylog.Failed && resp.Rcode == dns.RcodeRefused {
+		return // ACL refusals: scanners would flood the log
+	}
 	q := r.Question[0]
 	h.Queries.Record(querylog.Entry{
 		TS: start, Client: client.String(), Domain: filter.Normalize(q.Name), QType: q.Qtype,
@@ -100,7 +105,22 @@ func (h *Handler) record(start time.Time, client netip.Addr, r, resp *dns.Msg, o
 	})
 }
 
+func (h *Handler) allowed(client netip.Addr) bool {
+	if len(h.Allow) == 0 {
+		return true
+	}
+	for _, p := range h.Allow {
+		if p.Contains(client) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) handle(client netip.Addr, r *dns.Msg) (*dns.Msg, outcome) {
+	if !h.allowed(client) {
+		return reply(r, dns.RcodeRefused), outcome{status: querylog.Failed}
+	}
 	if r.Opcode != dns.OpcodeQuery {
 		return reply(r, dns.RcodeNotImplemented), outcome{status: querylog.Failed}
 	}
@@ -150,6 +170,9 @@ func (h *Handler) handle(client netip.Addr, r *dns.Msg) (*dns.Msg, outcome) {
 		status = querylog.Stale
 	}
 	out := outcome{status: status}
+	if dec.Reason == filter.ReasonExempt {
+		out.reason = dec.Reason
+	}
 	switch {
 	case !h.DNSSEC:
 	case resp.AuthenticatedData:
@@ -218,6 +241,9 @@ func (h *Handler) resolve(r *dns.Msg) (*dns.Msg, error) {
 	key := strings.ToLower(r.Question[0].Name) + "|" + strconv.Itoa(int(r.Question[0].Qtype))
 	if o := r.IsEdns0(); o != nil && o.Do() {
 		key += "|do"
+	}
+	if r.CheckingDisabled {
+		key += "|cd"
 	}
 	v, err, _ := h.flight.Do(key, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)

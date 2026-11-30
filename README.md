@@ -5,7 +5,7 @@ Pi-hole-compatible table layout; everything else is a clean design.
 
 Features: UDP/TCP DNS, cache, built-in iterative recursion from the root servers
 (the default; `dns.mode = recursive|hybrid|forward`), DNSSEC validation (on by
-default), gravity blocklists + allow/deny/regex rules + groups,
+default), gravity blocklists + allow/deny/regex rules + exempt devices,
 local DNS records / hosts files / conditional forwarding, async query log,
 REST API + embedded web UI, DoT and DoH listeners.
 
@@ -77,7 +77,7 @@ doh = ":443"
 and `GET|POST /api/{adlists,domains,records,conditional}` with
 `PATCH|DELETE /api/<name>/{id}`. Writes must be `application/json`.
 
-`/api/groups`, `/api/clients` and `PUT /api/{adlists,domains,clients}/{id}/groups` (`{"groups":[0,1]}`) manage groups.
+`/api/clients` manages exempt devices: `{"ip":"192.168.1.20" or CIDR,"hours":8}` (hours omitted = never expires); PATCH `{"enabled":false}` filters the device again. A single address overrides a wider subnet.
 Sample config and systemd unit: `packaging/`. SIGHUP also reloads the TLS certificate.
 
 Not implemented:

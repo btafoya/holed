@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"net/netip"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/btafoya/holed/internal/gravity"
 )
@@ -15,32 +15,26 @@ import (
 // Addr is a client address.
 type Addr = netip.Addr
 
-type groupSet []int32 // sorted, unique
-
-func (g groupSet) intersects(o groupSet) bool {
-	for _, a := range g {
-		for _, b := range o {
-			if a == b {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-type rule struct {
-	id     int64
-	groups groupSet
-}
-
 type regexRule struct {
 	re *regexp.Regexp
-	rule
+	id int64
+}
+
+// clientRule is a client row: exempt clients skip filtering until expires
+// (unix seconds; 0 = never). A non-exempt row still matters: it overrides a
+// wider exempt prefix.
+type clientRule struct {
+	exempt  bool
+	expires int64
+}
+
+func (c clientRule) active(now time.Time) bool {
+	return c.exempt && (c.expires == 0 || now.Unix() < c.expires)
 }
 
 type clientNet struct {
 	prefix netip.Prefix
-	groups groupSet
+	clientRule
 }
 
 // Stats describes a loaded snapshot.
@@ -52,144 +46,90 @@ type Stats struct {
 }
 
 type snapshot struct {
-	exactAllow, exactDeny map[string]rule
+	exactAllow, exactDeny map[string]int64
 	regexAllow, regexDeny []regexRule
 	gravity, anti         *gravity.Matcher
-	adlistGroups          map[uint32]groupSet
-	clientAddrs           map[netip.Addr]groupSet
+	clientAddrs           map[netip.Addr]clientRule
 	clientNets            []clientNet // longest prefix first
-	defaultGroups         groupSet
 }
 
-// clientGroups resolves a client to its groups: an exact address match wins,
-// then the longest matching prefix, else the default group.
-func (s *snapshot) clientGroups(c netip.Addr) groupSet {
+// exempt reports whether c is exempt: an exact address match wins, then the
+// longest matching prefix.
+func (s *snapshot) exempt(c netip.Addr, now time.Time) bool {
 	c = c.Unmap()
-	if g, ok := s.clientAddrs[c]; ok {
-		return g
+	if r, ok := s.clientAddrs[c]; ok {
+		return r.active(now)
 	}
 	for _, n := range s.clientNets {
 		if n.prefix.Contains(c) {
-			return n.groups
+			return n.active(now)
 		}
 	}
-	return s.defaultGroups
+	return false
 }
 
-func (s *snapshot) decide(client netip.Addr, d string) Decision {
-	cg := s.clientGroups(client)
-	if len(cg) == 0 {
-		return Decision{}
+func (s *snapshot) decide(client netip.Addr, d string, now time.Time) Decision {
+	if s.exempt(client, now) {
+		return Decision{Reason: ReasonExempt}
 	}
-	if r, ok := s.exactAllow[d]; ok && r.groups.intersects(cg) {
-		return Decision{Reason: ReasonAllowExact, ID: r.id}
+	if id, ok := s.exactAllow[d]; ok {
+		return Decision{Reason: ReasonAllowExact, ID: id}
 	}
 	for _, r := range s.regexAllow {
-		if r.groups.intersects(cg) && r.re.MatchString(d) {
+		if r.re.MatchString(d) {
 			return Decision{Reason: ReasonAllowRegex, ID: r.id}
 		}
 	}
-	if r, ok := s.exactDeny[d]; ok && r.groups.intersects(cg) {
-		return Decision{Blocked: true, Reason: ReasonDenyExact, ID: r.id}
+	if id, ok := s.exactDeny[d]; ok {
+		return Decision{Blocked: true, Reason: ReasonDenyExact, ID: id}
 	}
 	for _, r := range s.regexDeny {
-		if r.groups.intersects(cg) && r.re.MatchString(d) {
+		if r.re.MatchString(d) {
 			return Decision{Blocked: true, Reason: ReasonDenyRegex, ID: r.id}
 		}
 	}
-	for _, id := range s.gravity.Lookup(d) {
-		if !s.adlistGroups[id].intersects(cg) {
-			continue
+	if ids := s.gravity.Lookup(d); len(ids) > 0 {
+		if aids := s.anti.Lookup(d); len(aids) > 0 {
+			return Decision{Reason: ReasonAllowList, ID: int64(aids[0])}
 		}
-		for _, aid := range s.anti.Lookup(d) {
-			if s.adlistGroups[aid].intersects(cg) {
-				return Decision{Reason: ReasonAllowList, ID: int64(aid)}
-			}
-		}
-		return Decision{Blocked: true, Reason: ReasonGravity, ID: int64(id)}
+		return Decision{Blocked: true, Reason: ReasonGravity, ID: int64(ids[0])}
 	}
 	return Decision{}
-}
-
-func addGroup(m map[int64]groupSet, id int64, g sql.NullInt64, enabled map[int32]bool) {
-	if _, ok := m[id]; !ok {
-		m[id] = nil
-	}
-	if g.Valid && enabled[int32(g.Int64)] {
-		gs := int32(g.Int64)
-		if !slices.Contains(m[id], gs) {
-			m[id] = append(m[id], gs)
-			slices.Sort(m[id])
-		}
-	}
 }
 
 func load(ctx context.Context, db *sql.DB) (*snapshot, Stats, error) {
 	var st Stats
 	s := &snapshot{
-		exactAllow: map[string]rule{}, exactDeny: map[string]rule{},
-		adlistGroups: map[uint32]groupSet{}, clientAddrs: map[netip.Addr]groupSet{},
+		exactAllow: map[string]int64{}, exactDeny: map[string]int64{},
+		clientAddrs: map[netip.Addr]clientRule{},
 	}
 
-	enabled := map[int32]bool{}
-	rows, err := db.QueryContext(ctx, `SELECT id FROM "group" WHERE enabled = 1`)
-	if err != nil {
-		return nil, st, err
-	}
-	for rows.Next() {
-		var id int32
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, st, err
-		}
-		enabled[id] = true
-	}
-	rows.Close()
-	if enabled[0] {
-		s.defaultGroups = groupSet{0}
-	}
-
-	// Domain rules.
 	type dom struct {
+		id     int64
 		typ    int
 		domain string
 	}
-	doms := map[int64]dom{}
-	dgroups := map[int64]groupSet{}
-	rows, err = db.QueryContext(ctx, `
-		SELECT d.id, d.type, d.domain, g.group_id
-		FROM domainlist d LEFT JOIN domainlist_by_group g ON g.domainlist_id = d.id
-		WHERE d.enabled = 1`)
+	var doms []dom
+	rows, err := db.QueryContext(ctx, `SELECT id, type, domain FROM domainlist WHERE enabled = 1 ORDER BY id`)
 	if err != nil {
 		return nil, st, err
 	}
 	for rows.Next() {
-		var id int64
-		var typ int
-		var domain string
-		var g sql.NullInt64
-		if err := rows.Scan(&id, &typ, &domain, &g); err != nil {
+		var d dom
+		if err := rows.Scan(&d.id, &d.typ, &d.domain); err != nil {
 			rows.Close()
 			return nil, st, err
 		}
-		doms[id] = dom{typ, domain}
-		addGroup(dgroups, id, g, enabled)
+		doms = append(doms, d)
 	}
 	rows.Close()
-	ids := make([]int64, 0, len(doms))
-	for id := range doms {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		d := doms[id]
-		r := rule{id: id, groups: dgroups[id]}
+	for _, d := range doms {
 		switch d.typ {
 		case 0:
-			s.exactAllow[strings.ToLower(d.domain)] = r
+			s.exactAllow[strings.ToLower(d.domain)] = d.id
 			st.ExactAllow++
 		case 1:
-			s.exactDeny[strings.ToLower(d.domain)] = r
+			s.exactDeny[strings.ToLower(d.domain)] = d.id
 			st.ExactDeny++
 		case 2, 3:
 			re, err := regexp.Compile("(?i)" + d.domain)
@@ -198,75 +138,39 @@ func load(ctx context.Context, db *sql.DB) (*snapshot, Stats, error) {
 				continue
 			}
 			if d.typ == 2 {
-				s.regexAllow = append(s.regexAllow, regexRule{re, r})
+				s.regexAllow = append(s.regexAllow, regexRule{re, d.id})
 				st.RegexAllow++
 			} else {
-				s.regexDeny = append(s.regexDeny, regexRule{re, r})
+				s.regexDeny = append(s.regexDeny, regexRule{re, d.id})
 				st.RegexDeny++
 			}
 		}
 	}
 
-	// Clients.
-	cl := map[string]groupSet{}
-	rows, err = db.QueryContext(ctx, `
-		SELECT c.id, c.ip, g.group_id FROM client c
-		LEFT JOIN client_by_group g ON g.client_id = c.id`)
+	rows, err = db.QueryContext(ctx, `SELECT ip, enabled, COALESCE(expires, 0) FROM client`)
 	if err != nil {
 		return nil, st, err
 	}
-	cids := map[int64]string{}
-	cgroups := map[int64]groupSet{}
 	for rows.Next() {
-		var id int64
 		var ip string
-		var g sql.NullInt64
-		if err := rows.Scan(&id, &ip, &g); err != nil {
+		var r clientRule
+		if err := rows.Scan(&ip, &r.exempt, &r.expires); err != nil {
 			rows.Close()
 			return nil, st, err
 		}
-		cids[id] = ip
-		addGroup(cgroups, id, g, enabled)
-	}
-	rows.Close()
-	for id, ip := range cids {
-		cl[ip] = cgroups[id]
-	}
-	for ip, gs := range cl {
 		if p, err := netip.ParsePrefix(ip); err == nil {
-			s.clientNets = append(s.clientNets, clientNet{p.Masked(), gs})
+			s.clientNets = append(s.clientNets, clientNet{p.Masked(), r})
 		} else if a, err := netip.ParseAddr(ip); err == nil {
-			s.clientAddrs[a.Unmap()] = gs
+			s.clientAddrs[a.Unmap()] = r
 		} else {
 			continue // MAC, hostname and interface identifiers are not supported yet
 		}
 		st.Clients++
 	}
+	rows.Close()
 	sort.SliceStable(s.clientNets, func(i, j int) bool {
 		return s.clientNets[i].prefix.Bits() > s.clientNets[j].prefix.Bits()
 	})
-
-	// Adlist groups (shared by blocklists and allowlists).
-	rows, err = db.QueryContext(ctx, `
-		SELECT a.id, g.group_id FROM adlist a
-		JOIN adlist_by_group g ON g.adlist_id = a.id WHERE a.enabled = 1`)
-	if err != nil {
-		return nil, st, err
-	}
-	ag := map[int64]groupSet{}
-	for rows.Next() {
-		var id int64
-		var g sql.NullInt64
-		if err := rows.Scan(&id, &g); err != nil {
-			rows.Close()
-			return nil, st, err
-		}
-		addGroup(ag, id, g, enabled)
-	}
-	rows.Close()
-	for id, gs := range ag {
-		s.adlistGroups[uint32(id)] = gs
-	}
 
 	if s.gravity, err = gravity.LoadMatcher(ctx, db); err != nil {
 		return nil, st, err

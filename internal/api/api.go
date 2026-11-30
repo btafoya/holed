@@ -68,13 +68,8 @@ func (a *API) Handler() http.Handler {
 	for name, r := range resources {
 		mux.HandleFunc("GET /api/"+name, a.list(name, r))
 		mux.HandleFunc("POST /api/"+name, a.create(r))
-		if name != "clients" { // client has no enabled column
-			mux.HandleFunc("PATCH /api/"+name+"/{id}", a.toggle(r))
-		}
+		mux.HandleFunc("PATCH /api/"+name+"/{id}", a.toggle(r))
 		mux.HandleFunc("DELETE /api/"+name+"/{id}", a.remove(name, r))
-		if j, ok := junctions[name]; ok {
-			mux.HandleFunc("PUT /api/"+name+"/{id}/groups", a.setGroups(j))
-		}
 	}
 	sub, _ := fs.Sub(webFS, "web")
 	mux.Handle("/", http.FileServerFS(sub))
@@ -84,9 +79,10 @@ func (a *API) Handler() http.Handler {
 func (a *API) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 			if a.Token != "" {
-				got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-				if subtle.ConstantTimeCompare([]byte(got), []byte(a.Token)) != 1 {
+				got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+				if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(a.Token)) != 1 {
 					fail(w, 401, errors.New("unauthorized"))
 					return
 				}
@@ -204,11 +200,14 @@ func (a *API) startUpdate(w http.ResponseWriter, id int64) {
 		res, err := gravity.UpdateList(context.Background(), a.Gravity, &gravity.Fetcher{}, nil, id)
 		a.mu.Lock()
 		a.updating = false
-		a.lastRun = time.Now().Format(time.RFC3339) + " ok"
-		if err != nil {
-			a.lastRun = time.Now().Format(time.RFC3339) + " error: " + err.Error()
-		} else if res.Failed > 0 {
-			a.lastRun += " (" + strconv.Itoa(res.Failed) + " lists failed)"
+		ts := time.Now().Format(time.RFC3339)
+		switch {
+		case err != nil:
+			a.lastRun = ts + " error: " + err.Error()
+		case res.Failed > 0:
+			a.lastRun = ts + " done, " + strconv.Itoa(res.Failed) + " lists failed"
+		default:
+			a.lastRun = ts + " ok"
 		}
 		a.mu.Unlock()
 		if err == nil {
@@ -245,31 +244,13 @@ var resources = map[string]resource{
 				return err
 			}
 		}
-		tx, err := a.Gravity.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		res, err := tx.ExecContext(ctx, `INSERT INTO domainlist(type, domain, comment) VALUES (?,?,?)`, t, d, str(in, "comment"))
-		if err != nil {
-			return err
-		}
-		id, _ := res.LastInsertId()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO domainlist_by_group VALUES (?, 0)`, id); err != nil {
-			return err
-		}
-		return tx.Commit()
+		_, err := a.Gravity.ExecContext(ctx, `INSERT INTO domainlist(type, domain, comment) VALUES (?,?,?)`, t, d, str(in, "comment"))
+		return err
 	}},
 	"records": {"local_record", func(ctx context.Context, a *API, in map[string]any) error {
 		return localdns.AddRecord(ctx, a.Gravity, str(in, "name"), str(in, "type"), str(in, "value"), num(in, "ttl"))
 	}},
-	"groups": {`"group"`, func(ctx context.Context, a *API, in map[string]any) error {
-		if strings.TrimSpace(str(in, "name")) == "" {
-			return errors.New("name required")
-		}
-		_, err := a.Gravity.ExecContext(ctx, `INSERT INTO "group"(name, description) VALUES (?, ?)`, strings.TrimSpace(str(in, "name")), str(in, "description"))
-		return err
-	}},
+	// Exempt client: {"ip":"192.168.1.20" or CIDR,"hours":8}; hours omitted/0 = never expires.
 	"clients": {"client", func(ctx context.Context, a *API, in map[string]any) error {
 		ip := strings.TrimSpace(str(in, "ip"))
 		if _, err := netip.ParsePrefix(ip); err != nil {
@@ -277,27 +258,12 @@ var resources = map[string]resource{
 				return errors.New("ip must be an address or CIDR")
 			}
 		}
-		groups := []any{0.0} // Default group unless told otherwise
-		if g, ok := in["groups"].([]any); ok {
-			groups = g
+		var exp any
+		if h := num(in, "hours"); h > 0 {
+			exp = time.Now().Add(time.Duration(h) * time.Hour).Unix()
 		}
-		tx, err := a.Gravity.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		res, err := tx.ExecContext(ctx, `INSERT INTO client(ip, comment) VALUES (?, ?)`, ip, str(in, "comment"))
-		if err != nil {
-			return err
-		}
-		id, _ := res.LastInsertId()
-		for _, g := range groups {
-			f, _ := g.(float64)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO client_by_group VALUES (?, ?)`, id, int(f)); err != nil {
-				return err
-			}
-		}
-		return tx.Commit()
+		_, err := a.Gravity.ExecContext(ctx, `INSERT INTO client(ip, expires, comment) VALUES (?,?,?)`, ip, exp, str(in, "comment"))
+		return err
 	}},
 	"conditional": {"conditional_forward", func(ctx context.Context, a *API, in map[string]any) error {
 		return localdns.AddConditional(ctx, a.Gravity, str(in, "match"), str(in, "server"))
@@ -317,53 +283,10 @@ var resources = map[string]resource{
 	}},
 }
 
-// junctions maps a resource to its group-membership table and id column.
-var junctions = map[string][2]string{
-	"adlists": {"adlist_by_group", "adlist_id"},
-	"domains": {"domainlist_by_group", "domainlist_id"},
-	"clients": {"client_by_group", "client_id"},
-}
-
 // listQueries overrides the default SELECT for resources that show more.
 var listQueries = map[string]string{
 	"dnssec-skip": `SELECT id, domain, enabled, comment, CASE WHEN expires IS NULL THEN 'never' ELSE datetime(expires, 'unixepoch') END AS expires FROM dnssec_skip ORDER BY id`,
-	"clients":     `SELECT c.*, COALESCE((SELECT group_concat(group_id) FROM client_by_group WHERE client_id = c.id), '') AS groups FROM client c ORDER BY id`,
-}
-
-// setGroups replaces a row's group memberships: PUT {"groups":[0,2]}.
-func (a *API) setGroups(j [2]string) http.HandlerFunc {
-	return func(w http.ResponseWriter, req *http.Request) {
-		var in struct {
-			Groups []int `json:"groups"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
-			fail(w, 400, err)
-			return
-		}
-		tx, err := a.Gravity.BeginTx(req.Context(), nil)
-		if err != nil {
-			fail(w, 500, err)
-			return
-		}
-		defer tx.Rollback()
-		id := req.PathValue("id")
-		if _, err := tx.Exec(`DELETE FROM `+j[0]+` WHERE `+j[1]+` = ?`, id); err != nil {
-			fail(w, 500, err)
-			return
-		}
-		for _, g := range in.Groups {
-			if _, err := tx.Exec(`INSERT INTO `+j[0]+`(`+j[1]+`, group_id) VALUES (?, ?)`, id, g); err != nil {
-				fail(w, 400, err) // unknown group id violates the foreign key
-				return
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			fail(w, 500, err)
-			return
-		}
-		a.Reload()
-		writeJSON(w, 200, map[string]bool{"ok": true})
-	}
+	"clients":     `SELECT id, ip, enabled, comment, CASE WHEN expires IS NULL THEN 'never' ELSE datetime(expires, 'unixepoch') END AS expires FROM client ORDER BY id`,
 }
 
 func (a *API) list(name string, r resource) http.HandlerFunc {
@@ -428,8 +351,13 @@ func (a *API) toggle(r resource) http.HandlerFunc {
 			fail(w, 400, err)
 			return
 		}
-		if _, err := a.Gravity.ExecContext(req.Context(), `UPDATE `+r.table+` SET enabled=? WHERE id=?`, in.Enabled, req.PathValue("id")); err != nil {
+		res, err := a.Gravity.ExecContext(req.Context(), `UPDATE `+r.table+` SET enabled=? WHERE id=?`, in.Enabled, req.PathValue("id"))
+		if err != nil {
 			fail(w, 500, err)
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			fail(w, 404, errors.New("not found"))
 			return
 		}
 		a.Reload()
@@ -439,12 +367,13 @@ func (a *API) toggle(r resource) http.HandlerFunc {
 
 func (a *API) remove(name string, r resource) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		if name == "groups" && req.PathValue("id") == "0" {
-			fail(w, 400, errors.New("the Default group cannot be deleted"))
+		res, err := a.Gravity.ExecContext(req.Context(), `DELETE FROM `+r.table+` WHERE id=?`, req.PathValue("id"))
+		if err != nil {
+			fail(w, 500, err)
 			return
 		}
-		if _, err := a.Gravity.ExecContext(req.Context(), `DELETE FROM `+r.table+` WHERE id=?`, req.PathValue("id")); err != nil {
-			fail(w, 500, err)
+		if n, _ := res.RowsAffected(); n == 0 {
+			fail(w, 404, errors.New("not found"))
 			return
 		}
 		a.Reload()

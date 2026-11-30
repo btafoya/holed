@@ -76,6 +76,37 @@ func TestAuth(t *testing.T) {
 	}
 }
 
+func TestAuthRejects(t *testing.T) {
+	s, _ := setup(t, "secret")
+	if r, _ := do(t, "GET", s.URL+"/api/blocking", "wrong", ""); r.StatusCode != 401 {
+		t.Fatalf("wrong token: %d", r.StatusCode)
+	}
+	req, _ := http.NewRequest("GET", s.URL+"/api/blocking", nil)
+	req.Header.Set("Authorization", "secret") // no Bearer scheme
+	if r, _ := http.DefaultClient.Do(req); r.StatusCode != 401 {
+		t.Fatalf("schemeless token: %d", r.StatusCode)
+	}
+	if r, _ := do(t, "DELETE", s.URL+"/api/domains/1", "", ""); r.StatusCode != 401 {
+		t.Fatalf("unauthenticated DELETE: %d", r.StatusCode)
+	}
+	if r, _ := do(t, "GET", s.URL+"/", "", ""); r.StatusCode != 200 {
+		t.Fatalf("web UI must not need a token: %d", r.StatusCode)
+	}
+}
+
+func TestMissingRows(t *testing.T) {
+	s, _ := setup(t, "")
+	for _, c := range [][3]string{
+		{"PATCH", "/api/domains/99", `{"enabled":true}`},
+		{"DELETE", "/api/domains/99", ""},
+		{"PATCH", "/api/clients/99", `{"enabled":true}`},
+	} {
+		if r, _ := do(t, c[0], s.URL+c[1], "", c[2]); r.StatusCode != 404 {
+			t.Errorf("%s %s: %d, want 404", c[0], c[1], r.StatusCode)
+		}
+	}
+}
+
 func TestCRUDAndBlocking(t *testing.T) {
 	s, reloads := setup(t, "")
 	if r, b := do(t, "POST", s.URL+"/api/domains", "", `{"domain":"Bad.Example","type":1}`); r.StatusCode != 201 {
@@ -114,30 +145,30 @@ func TestCRUDAndBlocking(t *testing.T) {
 	}
 }
 
-func TestGroupsAndClients(t *testing.T) {
-	s, _ := setup(t, "")
-	if r, b := do(t, "POST", s.URL+"/api/groups", "", `{"name":"kids"}`); r.StatusCode != 201 {
-		t.Fatalf("group: %d %s", r.StatusCode, b)
-	}
-	if r, _ := do(t, "DELETE", s.URL+"/api/groups/0", "", ""); r.StatusCode != 400 {
-		t.Fatalf("default group deleted: %d", r.StatusCode)
-	}
-	if r, b := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"10.0.0.0/24","groups":[1]}`); r.StatusCode != 201 {
+func TestExemptClients(t *testing.T) {
+	s, reloads := setup(t, "")
+	if r, b := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"10.0.0.0/24","hours":2}`); r.StatusCode != 201 {
 		t.Fatalf("client: %d %s", r.StatusCode, b)
 	}
 	if r, _ := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"nope"}`); r.StatusCode != 400 {
 		t.Fatalf("bad ip: %d", r.StatusCode)
 	}
-	if r, b := do(t, "PUT", s.URL+"/api/clients/1/groups", "", `{"groups":[0,1]}`); r.StatusCode != 200 {
-		t.Fatalf("put groups: %d %s", r.StatusCode, b)
+	if r, _ := do(t, "POST", s.URL+"/api/clients", "", `{"ip":"10.0.0.0/24"}`); r.StatusCode != 400 {
+		t.Fatalf("duplicate: %d", r.StatusCode)
 	}
-	if r, _ := do(t, "PUT", s.URL+"/api/clients/1/groups", "", `{"groups":[99]}`); r.StatusCode != 400 {
-		t.Fatalf("unknown group accepted: %d", r.StatusCode)
+	if r, _ := do(t, "PATCH", s.URL+"/api/clients/1", "", `{"enabled":false}`); r.StatusCode != 200 {
+		t.Fatal("toggle")
 	}
 	_, b := do(t, "GET", s.URL+"/api/clients", "", "")
 	var rows []map[string]any
-	if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 1 || rows[0]["groups"] != "0,1" {
+	if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 1 || rows[0]["enabled"] != float64(0) && rows[0]["enabled"] != false || rows[0]["expires"] == "never" {
 		t.Fatalf("clients: %s", b)
+	}
+	if reloads.Load() < 2 {
+		t.Fatalf("reloads = %d", reloads.Load())
+	}
+	if r, _ := do(t, "GET", s.URL+"/api/groups", "", ""); r.StatusCode == 200 {
+		t.Fatal("groups endpoint still exists")
 	}
 }
 

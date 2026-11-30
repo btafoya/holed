@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -29,7 +30,7 @@ func (s *Server) ListenDoH(addr string, cfg *tls.Config) (net.Addr, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/dns-query", DoHHandler(s.handler))
-	hs := &http.Server{Handler: mux}
+	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	s.https = append(s.https, hs)
 	s.httpLns = append(s.httpLns, ln)
 	return ln.Addr(), nil

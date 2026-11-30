@@ -26,6 +26,19 @@ func TestLoadOverrides(t *testing.T) {
 	}
 }
 
+func TestAPIBindAndAllowNets(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.toml")
+	body := "[dns]\nallow_nets=[\"10.0.0.0/8\",\"::1\"]\n[api]\nlisten=\":8080\"\ntoken=\"s\"\n"
+	os.WriteFile(p, []byte(body), 0o600)
+	if _, err := Load(p); err != nil {
+		t.Fatalf("non-loopback with token: %v", err)
+	}
+	os.WriteFile(p, []byte("[api]\nlisten=\"localhost:8080\"\n"), 0o600)
+	if _, err := Load(p); err != nil {
+		t.Fatalf("localhost without token: %v", err)
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	cases := map[string]string{
 		"unknown field": "bogus=1\n",
@@ -34,6 +47,9 @@ func TestInvalid(t *testing.T) {
 		"no upstream":   "[dns]\nmode=\"forward\"\nupstreams=[]\n",
 		"hybrid no ups": "[dns]\nmode=\"hybrid\"\n",
 		"bad skip":      "[dns]\ndnssec_skip=[\"not a domain\"]\n",
+		"bad allow":     "[dns]\nallow_nets=[\"nope\"]\n",
+		"open api":      "[api]\nlisten=\":8080\"\n",
+		"lan api":       "[api]\nlisten=\"192.168.1.2:8080\"\n",
 	}
 	for name, body := range cases {
 		p := filepath.Join(t.TempDir(), "c.toml")

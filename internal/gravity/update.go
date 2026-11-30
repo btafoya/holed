@@ -37,20 +37,11 @@ func AddAdlist(ctx context.Context, db *sql.DB, address, comment string) (int64,
 
 // AddAdlistType is AddAdlist with an explicit adlist type.
 func AddAdlistType(ctx context.Context, db *sql.DB, address, comment string, typ int) (int64, error) {
-	tx, err := db.BeginTx(ctx, nil)
+	res, err := db.ExecContext(ctx, `INSERT INTO adlist(address, comment, type) VALUES (?, ?, ?)`, address, comment, typ)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO adlist(address, comment, type) VALUES (?, ?, ?)`, address, comment, typ)
-	if err != nil {
-		return 0, err
-	}
-	id, _ := res.LastInsertId()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO adlist_by_group(adlist_id, group_id) VALUES (?, 0)`, id); err != nil {
-		return 0, err
-	}
-	return id, tx.Commit()
+	return res.LastInsertId()
 }
 
 type listResult struct {

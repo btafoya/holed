@@ -119,6 +119,17 @@ CREATE TABLE dnssec_skip (
   comment TEXT,
   date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int))
 );
+`, `
+-- Groups are gone: every rule applies to every client. A client row now only
+-- exempts an address or CIDR from filtering while enabled (until expires;
+-- NULL = never). Rows from the group era were not exemptions: start them off.
+ALTER TABLE client ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT 1;
+ALTER TABLE client ADD COLUMN expires INTEGER;
+UPDATE client SET enabled = 0;
+DROP TABLE client_by_group;
+DROP TABLE adlist_by_group;
+DROP TABLE domainlist_by_group;
+DROP TABLE "group";
 `}
 
 // CacheMigrations is cache.db: a throwaway store for the resolver caches.

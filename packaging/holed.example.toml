@@ -13,6 +13,7 @@ upstreams = []      # used by mode forward, and as the fallback of mode hybrid; 
 dnssec = true       # validate; bogus answers return SERVFAIL. With mode=forward the upstreams must be DNSSEC-aware
 dnssec_skip = []    # negative trust anchors: names at or below these skip validation (also in the UI/API, with expiry)
 recursive_ipv6 = false  # let the recursive resolver use IPv6 (host needs working IPv6)
+# allow_nets = ["192.168.0.0/16", "10.0.0.0/8", "127.0.0.1"]  # others get REFUSED; empty = open (don't expose that)
 bogus_priv = true
 hosts_files = []    # e.g. ["/etc/hosts"]
 

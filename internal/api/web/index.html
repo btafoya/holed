@@ -123,7 +123,7 @@ td.acts .btn{margin-left:8px}
 <script>
 const groups = {
   Overview: ['Dashboard', 'Queries'],
-  Filtering: ['Adlists', 'Domains', 'Groups', 'Clients'],
+  Filtering: ['Adlists', 'Domains', 'Exempt'],
   DNS: ['Local DNS', 'Conditional', 'DNSSEC'],
 };
 const tabs = {
@@ -133,9 +133,10 @@ const tabs = {
   Domains: crud('domains', ['domain','type','comment'], ['id','type','domain','comment'],
     {inputs: {type:'<select name=type><option value=0>Allow<option value=1 selected>Deny<option value=2>Regex allow<option value=3>Regex deny</select>'},
      ph: {domain:'ads.example.com'}, empty:'No custom rules. Allow and deny entries you add show up here.'}),
-  Groups: crud('groups', ['name','description'], ['id','name','description'], {empty:'Only the Default group exists.'}),
-  Clients: crud('clients', ['ip','groups','comment'], ['id','ip','groups','comment'],
-    {ph: {ip:'192.168.1.20 or 192.168.1.0/24', groups:'group ids, e.g. 0,1'}, empty:'No clients. Every device uses the Default group.'}),
+  Exempt: crud('clients', ['ip','hours','comment'], ['id','ip','expires','comment'],
+    {ph: {ip:'192.168.1.20 or 192.168.1.0/24', hours:'expires in hours (blank = never)'},
+     intro: async () => '<p>Devices listed here are never blocked. Untick Enabled to filter a device again; a single address overrides a wider subnet.</p>',
+     empty:'No exempt devices. Every device is filtered.'}),
   'Local DNS': crud('records', ['name','type','value','ttl'], ['id','name','type','value','ttl'],
     {inputs: {type:'<select name=type><option>A<option>AAAA<option>CNAME<option>PTR</select>'},
      ph: {name:'nas.lan', value:'192.168.1.5', ttl:'ttl (seconds)'}, empty:'No local records.'}),
@@ -286,7 +287,7 @@ async function queries() {
   timer = setInterval(draw, 5000);
 }
 
-const TITLES = {adlists:'Adlists', domains:'Domains', groups:'Groups', clients:'Clients', records:'Local DNS', conditional:'Conditional forwarding', 'dnssec-skip':'DNSSEC skip list'};
+const TITLES = {adlists:'Adlists', domains:'Domains', clients:'Exempt devices', records:'Local DNS', conditional:'Conditional forwarding', 'dnssec-skip':'DNSSEC skip list'};
 function crud(res, fields, cols, {inputs = {}, ph = {}, actions = [], intro, empty = 'Nothing here yet.'} = {}) {
   return async () => {
     const pre = intro ? await intro() : '';
@@ -303,8 +304,6 @@ function crud(res, fields, cols, {inputs = {}, ph = {}, actions = [], intro, emp
     $('#f').onsubmit = async e => {
       e.preventDefault();
       const d = Object.fromEntries(new FormData(e.target));
-      if ('groups' in d) d.groups = d.groups.split(',').map(s => s.trim()).filter(Boolean).map(Number); // blank = Default
-      if (res === 'clients' && !d.groups.length) delete d.groups;
       for (const k of ['type','ttl','hours']) if (k in d && /^\d+$/.test(d[k])) d[k] = +d[k];
       try { await api(res, 'POST', d); e.target.reset(); $('#err').textContent = ''; draw(); } catch (x) { $('#err').textContent = x.message; }
     };

@@ -1,13 +1,13 @@
-// Package filter decides whether a query is blocked, based on per-client
-// groups, exact and regex allow/deny lists, and gravity blocklists.
+// Package filter decides whether a query is blocked, based on exact and regex
+// allow/deny lists and gravity blocklists. Exempt clients skip all of it.
 //
 // Precedence (first applicable rule wins):
 //
-//  1. exact allow  2. regex allow  3. exact deny  4. regex deny  5. gravity
+//  1. exempt client  2. exact allow  3. regex allow  4. exact deny
+//  5. regex deny  6. gravity
 //
 // A gravity match is overridden when an allowlist adlist (antigravity)
-// that applies to the client also contains the domain. A rule applies to a
-// client only if the rule and the client share at least one enabled group.
+// also contains the domain.
 package filter
 
 import (
@@ -30,12 +30,13 @@ const (
 	ReasonDenyExact
 	ReasonDenyRegex
 	ReasonGravity
-	ReasonCNAME // set by the query pipeline for blocked CNAME targets
+	ReasonCNAME  // set by the query pipeline for blocked CNAME targets
+	ReasonExempt // client is exempt from filtering
 )
 
 func (r Reason) String() string {
 	return [...]string{"none", "allow-exact", "allow-regex", "allow-list",
-		"deny-exact", "deny-regex", "gravity", "cname"}[r]
+		"deny-exact", "deny-regex", "gravity", "cname", "exempt"}[r]
 }
 
 // Decision is the result of filtering one query.
@@ -45,10 +46,10 @@ type Decision struct {
 	ID      int64 // domainlist id or adlist id that matched, if any
 }
 
-// Allowed reports whether an explicit allow rule matched; the pipeline
-// skips CNAME inspection for these.
+// Allowed reports whether an explicit allow rule matched or the client is
+// exempt; the pipeline skips CNAME inspection for these.
 func (d Decision) Allowed() bool {
-	return d.Reason == ReasonAllowExact || d.Reason == ReasonAllowRegex
+	return d.Reason == ReasonAllowExact || d.Reason == ReasonAllowRegex || d.Reason == ReasonExempt
 }
 
 // Normalize lowercases a DNS name and strips the trailing dot.
@@ -110,5 +111,5 @@ func (f *Filter) Decide(client Addr, domain string) Decision {
 	if s == nil {
 		return Decision{}
 	}
-	return s.decide(client, Normalize(domain))
+	return s.decide(client, Normalize(domain), f.clock())
 }
