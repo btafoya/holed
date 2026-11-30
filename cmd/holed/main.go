@@ -4,8 +4,11 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"flag"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,6 +25,7 @@ import (
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/gravity"
 	"github.com/btafoya/holed/internal/localdns"
+	"github.com/btafoya/holed/internal/persist"
 	"github.com/btafoya/holed/internal/querylog"
 	"github.com/btafoya/holed/internal/resolver"
 	"github.com/btafoya/holed/internal/server"
@@ -125,16 +129,38 @@ func run() error {
 	}
 	zone := &localdns.Zone{}
 	var upstream resolver.Resolver
+	var rec *resolver.Recursive
 	switch cfg.DNS.Mode {
 	case "forward":
 		upstream = &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}
 	case "recursive":
-		upstream = &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}
+		rec = &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}
+		upstream = rec
+		if len(cfg.DNS.Upstreams) > 0 {
+			log.Warn(`dns.upstreams is ignored in recursive mode; set dns.mode = "hybrid" to use it as a fallback`)
+		}
 	case "hybrid": // recursive first, forwarders if it fails
-		upstream = resolver.Hybrid{Primary: &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}, Fallback: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}}
+		rec = &resolver.Recursive{IPv6: cfg.DNS.RecursiveIPv6}
+		upstream = resolver.Hybrid{Primary: rec, Fallback: &resolver.Forwarder{Upstreams: cfg.DNS.Upstreams}}
 	}
+	nta := &resolver.NTA{}
+	var val *resolver.Validator
 	if cfg.DNS.DNSSEC {
-		upstream = &resolver.Validator{Inner: upstream}
+		val = &resolver.Validator{Inner: upstream, NTA: nta}
+		upstream = val
+	}
+	answers := cache.New(cache.Config{
+		Size: cfg.DNS.Cache.Size, MinTTL: time.Duration(cfg.DNS.Cache.MinTTL), MaxTTL: time.Duration(cfg.DNS.Cache.MaxTTL),
+		StaleWindow: time.Duration(cfg.DNS.Cache.StaleWindow),
+	})
+	reloadNTA := func() {
+		changed, err := nta.Reload(ctx0, gdb, cfg.DNS.DNSSECSkip)
+		if err != nil {
+			log.Error("dnssec skip reload failed; keeping previous", "err", err)
+		} else if changed {
+			answers.Flush() // answers cached while a name was (not) skipped are no longer right
+			log.Info("dnssec skip list loaded", "entries", nta.Len())
+		}
 	}
 	cond := &localdns.Conditional{Default: upstream, BogusPriv: cfg.DNS.BogusPriv}
 	reloadLocal := func() {
@@ -154,18 +180,19 @@ func run() error {
 	}
 	reload()
 	reloadLocal()
+	reloadNTA()
 	ql := querylog.New(qdb)
 	defer ql.Close()
 	h := &server.Handler{
 		Queries:  ql,
 		Resolver: cond,
 		Local:    zone,
-		Cache: cache.New(cache.Config{
-			Size: cfg.DNS.Cache.Size, MinTTL: time.Duration(cfg.DNS.Cache.MinTTL), MaxTTL: time.Duration(cfg.DNS.Cache.MaxTTL),
-		}),
-		Filter: flt,
-		Block:  blocker(cfg),
-		Log:    log,
+		Cache:    answers,
+		Filter:   flt,
+		Block:    blocker(cfg),
+		Log:      log,
+		DNSSEC:   cfg.DNS.DNSSEC,
+		NTA:      nta,
 	}
 	srv := server.New(h, log)
 	for _, addr := range cfg.DNS.Listen {
@@ -206,9 +233,58 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	reloadAll := func() { reload(); reloadLocal() }
+	// Resolver caches survive restarts in cache.db (disposable: a bad file is replaced).
+	saved := make(chan struct{})
+	go func() { // runs until shutdown, then saves once more
+		defer close(saved)
+		cdb := openCacheDB(cfg.Storage.CacheDB, log)
+		if cdb == nil {
+			return
+		}
+		defer cdb.Close()
+		srcs := map[string]persist.Source{"answers": answers}
+		if rec != nil {
+			srcs["cuts"] = rec
+		}
+		if val != nil {
+			maps.Copy(srcs, val.Sources())
+		}
+		if err := persist.Load(ctx, cdb, srcs, time.Now()); err != nil {
+			log.Warn("cache.db load failed", "err", err)
+		}
+		persist.Run(ctx, cdb, srcs, 5*time.Minute, log)
+	}()
+	if rec != nil {
+		go rec.RunPriming(ctx, log)
+	}
+	go func() { // lapse expired negative trust anchors
+		for {
+			select {
+			case <-time.After(30 * time.Second):
+				if nta.Expire() {
+					answers.Flush()
+					log.Info("dnssec skip entry expired", "entries", nta.Len())
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	status := func() any {
+		s := map[string]any{"mode": cfg.DNS.Mode, "dnssec": cfg.DNS.DNSSEC, "answers": answers.Len(), "skip_entries": nta.Len()}
+		if rec != nil {
+			s["recursive"] = rec.Status()
+		}
+		if val != nil {
+			k, d := val.Sizes()
+			s["keys"], s["ds"] = k, d
+		}
+		return s
+	}
+
+	reloadAll := func() { reload(); reloadLocal(); reloadNTA() }
 	if cfg.API.Listen != "" {
-		api := &api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Token: cfg.API.Token}
+		api := &api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Status: status, Token: cfg.API.Token}
 		hs := &http.Server{Addr: cfg.API.Listen, Handler: api.Handler()}
 		ln, err := net.Listen("tcp", cfg.API.Listen)
 		if err != nil {
@@ -238,8 +314,7 @@ func run() error {
 		for {
 			select {
 			case <-hup:
-				reload()
-				reloadLocal()
+				reloadAll()
 				if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
 					if err := loadCert(); err != nil {
 						log.Error("tls reload failed; keeping previous certificate", "err", err)
@@ -250,10 +325,32 @@ func run() error {
 			}
 		}
 	}()
-	log.Info("holed started", "upstreams", cfg.DNS.Upstreams)
+	log.Info("holed started", "mode", cfg.DNS.Mode, "dnssec", cfg.DNS.DNSSEC, "upstreams", cfg.DNS.Upstreams)
 	err = srv.Serve(ctx)
 	log.Info("shutting down")
+	stop()
+	<-saved // cache.db is written once more before exit
 	return err
+}
+
+// openCacheDB opens cache.db, replacing it if it is unreadable. It returns nil
+// (no persistence) if path is empty or the file cannot be used.
+func openCacheDB(path string, log *slog.Logger) *sql.DB {
+	if path == "" {
+		return nil
+	}
+	db, err := store.OpenCache(path)
+	if err != nil {
+		log.Warn("cache.db unusable; recreating", "err", err)
+		for _, f := range []string{path, path + "-wal", path + "-shm"} {
+			os.Remove(f)
+		}
+		if db, err = store.OpenCache(path); err != nil {
+			log.Warn("cache.db disabled", "err", err)
+			return nil
+		}
+	}
+	return db
 }
 
 func blocker(cfg config.Config) server.Blocker {

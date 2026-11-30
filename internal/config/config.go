@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/miekg/dns"
 	toml "github.com/pelletier/go-toml/v2"
 )
 
@@ -28,9 +29,11 @@ type Log struct {
 }
 
 type DNS struct {
-	Listen    []string `toml:"listen"`    // host:port, UDP+TCP
+	Listen []string `toml:"listen"` // host:port, UDP+TCP
+	// Upstreams are used by mode "forward", and as the fallback of "hybrid".
+	// They are ignored in mode "recursive" (the default).
 	Upstreams []string `toml:"upstreams"` // host:port (plain) for now
-	Mode      string   `toml:"mode"`      // forward|recursive|hybrid
+	Mode      string   `toml:"mode"`      // recursive (default)|hybrid|forward
 	// HostsFiles are /etc/hosts-style files served as local records.
 	HostsFiles []string `toml:"hosts_files"`
 	// BogusPriv answers reverse lookups for private ranges with NXDOMAIN
@@ -38,8 +41,11 @@ type DNS struct {
 	// local record applies).
 	BogusPriv bool `toml:"bogus_priv"`
 	// DNSSEC validates answers (AD bit set when secure, SERVFAIL when bogus).
-	// With mode "forward" the upstreams must be DNSSEC-aware.
+	// On by default. With mode "forward" the upstreams must be DNSSEC-aware.
 	DNSSEC bool `toml:"dnssec"`
+	// DNSSECSkip lists negative trust anchors: names at or below these skip
+	// validation. More can be added at runtime (with an expiry) via the API.
+	DNSSECSkip []string `toml:"dnssec_skip"`
 	// RecursiveIPv6 lets the recursive resolver contact name servers over IPv6.
 	RecursiveIPv6 bool  `toml:"recursive_ipv6"`
 	Cache         Cache `toml:"cache"`
@@ -49,6 +55,9 @@ type Cache struct {
 	Size   int      `toml:"size"`
 	MinTTL Duration `toml:"min_ttl"`
 	MaxTTL Duration `toml:"max_ttl"`
+	// StaleWindow is how long an expired answer may still be served when
+	// resolution fails (RFC 8767). 0 disables serve-stale.
+	StaleWindow Duration `toml:"stale_window"`
 }
 
 type Blocking struct {
@@ -59,8 +68,10 @@ type Blocking struct {
 }
 
 type Storage struct {
-	GravityDB string   `toml:"gravity_db"`
-	QueriesDB string   `toml:"queries_db"`
+	GravityDB string `toml:"gravity_db"`
+	QueriesDB string `toml:"queries_db"`
+	// CacheDB persists resolver caches across restarts. Disposable; empty disables.
+	CacheDB   string   `toml:"cache_db"`
 	Retention Duration `toml:"retention"`
 }
 
@@ -85,15 +96,16 @@ func Default() Config {
 		Log: Log{Level: "info", Format: "text"},
 		DNS: DNS{
 			Listen:    []string{":53"},
-			Upstreams: []string{"1.1.1.1:53", "9.9.9.9:53"},
-			Mode:      "forward",
+			Mode:      "recursive",
+			DNSSEC:    true,
 			BogusPriv: true,
-			Cache:     Cache{Size: 10000, MinTTL: 0, MaxTTL: Duration(24 * time.Hour)},
+			Cache:     Cache{Size: 10000, MinTTL: 0, MaxTTL: Duration(24 * time.Hour), StaleWindow: Duration(24 * time.Hour)},
 		},
 		Blocking: Blocking{Enabled: true, Mode: "null", IPv4: "0.0.0.0", IPv6: "::"},
 		Storage: Storage{
 			GravityDB: "gravity.db",
 			QueriesDB: "queries.db",
+			CacheDB:   "cache.db",
 			Retention: Duration(91 * 24 * time.Hour),
 		},
 		API: API{Listen: "127.0.0.1:8080"},
@@ -153,6 +165,14 @@ func (c Config) Validate() error {
 		if _, _, err := net.SplitHostPort(u); err != nil {
 			add("dns.upstreams %q: %v", u, err)
 		}
+	}
+	for _, d := range c.DNS.DNSSECSkip {
+		if _, ok := dns.IsDomainName(d); !ok || strings.ContainsAny(d, " \t/") {
+			add("dns.dnssec_skip %q is not a domain name", d)
+		}
+	}
+	if c.DNS.Cache.StaleWindow < 0 {
+		add("dns.cache.stale_window must be >= 0")
 	}
 	if c.DNS.Cache.Size < 0 {
 		add("dns.cache.size must be >= 0")

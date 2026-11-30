@@ -7,10 +7,12 @@ format = "text"     # text | json
 
 [dns]
 listen = [":53"]
-mode = "forward"    # forward | recursive | hybrid (recursive, forwarders as fallback)
-upstreams = ["1.1.1.1:53", "9.9.9.9:53"]
-dnssec = false      # validate; with mode=forward the upstreams must be DNSSEC-aware
-recursive_ipv6 = false
+mode = "recursive"  # recursive (resolve from the root servers) | hybrid (recursive, then upstreams) | forward
+upstreams = []      # used by mode forward, and as the fallback of mode hybrid; ignored in recursive
+                    # e.g. ["1.1.1.1:53", "9.9.9.9:53"]
+dnssec = true       # validate; bogus answers return SERVFAIL. With mode=forward the upstreams must be DNSSEC-aware
+dnssec_skip = []    # negative trust anchors: names at or below these skip validation (also in the UI/API, with expiry)
+recursive_ipv6 = false  # let the recursive resolver use IPv6 (host needs working IPv6)
 bogus_priv = true
 hosts_files = []    # e.g. ["/etc/hosts"]
 
@@ -18,6 +20,7 @@ hosts_files = []    # e.g. ["/etc/hosts"]
 size = 10000
 min_ttl = "0s"
 max_ttl = "24h"
+stale_window = "24h"  # serve an expired answer this long when resolution fails; "0s" disables
 
 [blocking]
 enabled = true
@@ -28,6 +31,7 @@ ipv6 = "::"
 [storage]
 gravity_db = "/var/lib/holed/gravity.db"
 queries_db = "/var/lib/holed/queries.db"
+cache_db = "/var/lib/holed/cache.db"  # resolver caches; safe to delete, "" disables
 retention = "2184h" # 91 days
 
 [api]

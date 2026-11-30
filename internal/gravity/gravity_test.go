@@ -205,3 +205,30 @@ func TestAntigravityAndInfo(t *testing.T) {
 		t.Fatalf("info counts: %s %s", gc, ac)
 	}
 }
+
+func TestUpdateListOnlyTouchesThatList(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.txt"), filepath.Join(dir, "b.txt")
+	os.WriteFile(a, []byte("a1.example.com\n"), 0o600)
+	os.WriteFile(b, []byte("b1.example.com\n"), 0o600)
+	db, _ := store.OpenGravity(filepath.Join(dir, "g.db"))
+	defer db.Close()
+	ctx := context.Background()
+	ida, _ := AddAdlist(ctx, db, a, "")
+	AddAdlist(ctx, db, b, "")
+	if _, err := Update(ctx, db, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(a, []byte("a1.example.com\na2.example.com\n"), 0o600)
+	os.WriteFile(b, []byte("changed.example.com\n"), 0o600)
+	res, err := UpdateList(ctx, db, nil, nil, ida)
+	if err != nil || res.Lists != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	var na, nb int
+	db.QueryRow(`SELECT count(*) FROM gravity WHERE domain = 'a2.example.com'`).Scan(&na)
+	db.QueryRow(`SELECT count(*) FROM gravity WHERE domain = 'b1.example.com'`).Scan(&nb)
+	if na != 1 || nb != 1 {
+		t.Fatalf("a2=%d (want 1), b1=%d (want 1: list b must be untouched)", na, nb)
+	}
+}

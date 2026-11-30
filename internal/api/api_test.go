@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/store"
@@ -136,5 +138,55 @@ func TestGroupsAndClients(t *testing.T) {
 	var rows []map[string]any
 	if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 1 || rows[0]["groups"] != "0,1" {
 		t.Fatalf("clients: %s", b)
+	}
+}
+
+func TestUpdateSingleAdlist(t *testing.T) {
+	s, reloads := setup(t, "")
+	list := filepath.Join(t.TempDir(), "l.txt")
+	os.WriteFile(list, []byte("one.example\n"), 0o600)
+	if r, b := do(t, "POST", s.URL+"/api/adlists", "", `{"address":"`+list+`"}`); r.StatusCode != 201 {
+		t.Fatalf("create: %d %s", r.StatusCode, b)
+	}
+	if r, _ := do(t, "POST", s.URL+"/api/adlists/99/update", "", `{}`); r.StatusCode != 404 {
+		t.Fatalf("unknown id: %d", r.StatusCode)
+	}
+	before := reloads.Load()
+	if r, b := do(t, "POST", s.URL+"/api/adlists/1/update", "", `{}`); r.StatusCode != 202 {
+		t.Fatalf("update: %d %s", r.StatusCode, b)
+	}
+	for range 100 { // wait for the background update to finish and reload rules
+		if reloads.Load() > before {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("update did not complete")
+}
+
+func TestDNSSECSkipAndStatus(t *testing.T) {
+	s, reloads := setup(t, "")
+	if r, b := do(t, "POST", s.URL+"/api/dnssec-skip", "", `{"domain":"Broken.Example.","hours":2}`); r.StatusCode != 201 {
+		t.Fatalf("create: %d %s", r.StatusCode, b)
+	}
+	if r, _ := do(t, "POST", s.URL+"/api/dnssec-skip", "", `{"domain":"two words"}`); r.StatusCode != 400 {
+		t.Fatalf("bad domain: %d", r.StatusCode)
+	}
+	if r, _ := do(t, "POST", s.URL+"/api/dnssec-skip", "", `{"domain":"broken.example"}`); r.StatusCode != 400 {
+		t.Fatalf("duplicate: %d", r.StatusCode)
+	}
+	_, b := do(t, "GET", s.URL+"/api/dnssec-skip", "", "")
+	var rows []map[string]any
+	if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 1 || rows[0]["domain"] != "broken.example" || rows[0]["expires"] == "never" {
+		t.Fatalf("list: %s", b)
+	}
+	if reloads.Load() == 0 {
+		t.Fatal("create did not reload")
+	}
+	if r, _ := do(t, "DELETE", s.URL+"/api/dnssec-skip/1", "", ""); r.StatusCode != 204 {
+		t.Fatal("delete")
+	}
+	if r, b := do(t, "GET", s.URL+"/api/status", "", ""); r.StatusCode != 200 || string(b) == "" {
+		t.Fatalf("status: %d %s", r.StatusCode, b)
 	}
 }

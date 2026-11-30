@@ -61,6 +61,19 @@ func OpenGravity(path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// OpenCache opens cache.db and applies its schema. The file is disposable.
+func OpenCache(path string) (*sql.DB, error) {
+	db, err := Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := Migrate(db, CacheMigrations); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 // OpenQueries opens queries.db and applies its schema.
 func OpenQueries(path string) (*sql.DB, error) {
 	db, err := Open(path)

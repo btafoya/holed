@@ -65,13 +65,23 @@ type listResult struct {
 // Update downloads every enabled adlist and rewrites gravity in one
 // transaction. A list that fails to download keeps its previous rows.
 func Update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger) (Result, error) {
+	return update(ctx, db, f, log, 0)
+}
+
+// UpdateList re-downloads only the adlist with the given id (if enabled); the
+// other lists keep their existing rows.
+func UpdateList(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger, id int64) (Result, error) {
+	return update(ctx, db, f, log, id)
+}
+
+func update(ctx context.Context, db *sql.DB, f *Fetcher, log *slog.Logger, only int64) (Result, error) {
 	var res Result
 	type src struct {
 		id   int64
 		addr string
 		typ  int
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id, address, type FROM adlist WHERE enabled = 1 ORDER BY id`)
+	rows, err := db.QueryContext(ctx, `SELECT id, address, type FROM adlist WHERE enabled = 1 AND (?1 = 0 OR id = ?1) ORDER BY id`, only)
 	if err != nil {
 		return res, err
 	}

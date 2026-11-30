@@ -16,9 +16,21 @@ const (
 	Blocked   = 3
 	Local     = 4
 	Failed    = 5
+	Stale     = 6 // expired cache entry served because resolution failed
 )
 
-var statusNames = map[int]string{Forwarded: "forwarded", Cached: "cached", Blocked: "blocked", Local: "local", Failed: "failed"}
+// DNSSEC outcomes stored in queries.dnssec.
+const (
+	DNSSECNone     = 0 // not applicable (blocked, local, validation off)
+	DNSSECSecure   = 1
+	DNSSECInsecure = 2
+	DNSSECBogus    = 3
+	DNSSECSkipped  = 4 // name covered by a negative trust anchor
+)
+
+var statusNames = map[int]string{Forwarded: "forwarded", Cached: "cached", Blocked: "blocked", Local: "local", Failed: "failed", Stale: "stale"}
+
+var dnssecNames = map[int]string{DNSSECSecure: "secure", DNSSECInsecure: "insecure", DNSSECBogus: "bogus", DNSSECSkipped: "skipped"}
 
 // StatusName returns the display name of a status.
 func StatusName(s int) string {
@@ -39,6 +51,8 @@ type Entry struct {
 	Rcode     int       `json:"rcode"`
 	ReplyMs   float64   `json:"reply_ms"`
 	ListID    int64     `json:"list_id,omitempty"`
+	DNSSEC    int       `json:"dnssec"`
+	DNSSECStr string    `json:"dnssec_name,omitempty"`
 	StatusStr string    `json:"status_name,omitempty"`
 	ID        int64     `json:"id,omitempty"`
 }
@@ -112,8 +126,8 @@ func (l *Logger) write(es []Entry) error {
 	if err != nil {
 		return err
 	}
-	st, err := tx.Prepare(`INSERT INTO queries (ts, client, domain, qtype, status, reply_type, rcode, reply_ms, list_id)
-		VALUES (?,?,?,?,?,?,?,?,?)`)
+	st, err := tx.Prepare(`INSERT INTO queries (ts, client, domain, qtype, status, reply_type, rcode, reply_ms, list_id, dnssec)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -124,7 +138,7 @@ func (l *Logger) write(es []Entry) error {
 		if e.ListID != 0 {
 			list = e.ListID
 		}
-		if _, err := st.Exec(e.TS.UnixMilli(), e.Client, e.Domain, e.QType, e.Status, e.Reason, e.Rcode, e.ReplyMs, list); err != nil {
+		if _, err := st.Exec(e.TS.UnixMilli(), e.Client, e.Domain, e.QType, e.Status, e.Reason, e.Rcode, e.ReplyMs, list, e.DNSSEC); err != nil {
 			tx.Rollback()
 			return err
 		}
@@ -154,7 +168,7 @@ func Recent(ctx context.Context, db *sql.DB, f Filter) ([]Entry, error) {
 	if f.Limit <= 0 || f.Limit > 1000 {
 		f.Limit = 100
 	}
-	q := `SELECT id, ts, client, domain, qtype, status, reply_type, rcode, COALESCE(reply_ms,0), COALESCE(list_id,0) FROM queries WHERE 1=1`
+	q := `SELECT id, ts, client, domain, qtype, status, reply_type, rcode, COALESCE(reply_ms,0), COALESCE(list_id,0), dnssec FROM queries WHERE 1=1`
 	var args []any
 	if f.Domain != "" {
 		q += ` AND instr(domain, ?) > 0`
@@ -183,11 +197,12 @@ func Recent(ctx context.Context, db *sql.DB, f Filter) ([]Entry, error) {
 	for rows.Next() {
 		var e Entry
 		var ms int64
-		if err := rows.Scan(&e.ID, &ms, &e.Client, &e.Domain, &e.QType, &e.Status, &e.Reason, &e.Rcode, &e.ReplyMs, &e.ListID); err != nil {
+		if err := rows.Scan(&e.ID, &ms, &e.Client, &e.Domain, &e.QType, &e.Status, &e.Reason, &e.Rcode, &e.ReplyMs, &e.ListID, &e.DNSSEC); err != nil {
 			return nil, err
 		}
 		e.TS = time.UnixMilli(ms)
 		e.StatusStr = StatusName(e.Status)
+		e.DNSSECStr = dnssecNames[e.DNSSEC]
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -211,6 +226,7 @@ type Stats struct {
 	Total      int64            `json:"total"`
 	Blocked    int64            `json:"blocked"`
 	ByStatus   map[string]int64 `json:"by_status"`
+	DNSSEC     map[string]int64 `json:"dnssec"` // secure / insecure / bogus / skipped
 	TopDomains []Count          `json:"top_domains"`
 	TopBlocked []Count          `json:"top_blocked"`
 	TopClients []Count          `json:"top_clients"`
@@ -220,8 +236,22 @@ type Stats struct {
 // Summary computes Stats for queries since `since`, with the timeline split
 // into buckets of the given width.
 func Summary(ctx context.Context, db *sql.DB, since time.Time, bucket time.Duration, top int) (Stats, error) {
-	st := Stats{ByStatus: map[string]int64{}}
+	st := Stats{ByStatus: map[string]int64{}, DNSSEC: map[string]int64{}}
 	ms := since.UnixMilli()
+	dr, err := db.QueryContext(ctx, `SELECT dnssec, COUNT(*) FROM queries WHERE ts >= ? AND dnssec > 0 GROUP BY dnssec`, ms)
+	if err != nil {
+		return st, err
+	}
+	for dr.Next() {
+		var d int
+		var n int64
+		if err := dr.Scan(&d, &n); err != nil {
+			dr.Close()
+			return st, err
+		}
+		st.DNSSEC[dnssecNames[d]] = n
+	}
+	dr.Close()
 	rows, err := db.QueryContext(ctx, `SELECT status, COUNT(*) FROM queries WHERE ts >= ? GROUP BY status`, ms)
 	if err != nil {
 		return st, err

@@ -1,0 +1,11 @@
+# Test environment: docker build -f packaging/Dockerfile.test -t holed-test .
+# Run:               docker run --rm -v "$PWD":/src holed-test [go test args]
+FROM ubuntu:24.04
+ARG GO_VERSION=1.27.0
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl dnsutils git gcc \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz | tar -C /usr/local -xz
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOFLAGS=-buildvcs=false
+WORKDIR /src
+ENTRYPOINT ["go", "test"]
+CMD ["./..."]

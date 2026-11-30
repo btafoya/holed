@@ -4,6 +4,7 @@ package cache
 
 import (
 	"container/list"
+	"encoding/json"
 	"hash/fnv"
 	"strconv"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/btafoya/holed/internal/persist"
 )
 
 const numShards = 16
@@ -20,13 +23,25 @@ type Config struct {
 	Size   int           // total entries; <= 0 disables the cache
 	MinTTL time.Duration // lower bound on entry lifetime
 	MaxTTL time.Duration // upper bound on entry lifetime (0 = unbounded)
+	// StaleWindow keeps expired entries for GetStale (RFC 8767); 0 disables.
+	StaleWindow time.Duration
 }
 
+// Prefetch policy: an entry hit PrefetchHits times that is in the last
+// PrefetchFrac of its lifetime is reported for refresh by GetEx.
+const (
+	PrefetchHits = 3
+	PrefetchFrac = 10 // 1/10 of the lifetime
+	StaleTTL     = 30 // seconds, TTL on stale answers
+)
+
 type entry struct {
-	key     string
-	msg     *dns.Msg
-	stored  time.Time
-	expires time.Time
+	key         string
+	msg         *dns.Msg
+	stored      time.Time
+	expires     time.Time
+	hits        int
+	prefetching bool
 }
 
 type shard struct {
@@ -77,12 +92,20 @@ func (c *Cache) shardFor(key string) *shard {
 // Get returns a cached response for q with TTLs decremented, or nil.
 // The returned message is a private copy.
 func (c *Cache) Get(q *dns.Msg) *dns.Msg {
+	m, _ := c.GetEx(q)
+	return m
+}
+
+// GetEx is Get that also reports whether the entry is popular and close to
+// expiry, so the caller should refresh it in the background. It reports true
+// once per entry lifetime.
+func (c *Cache) GetEx(q *dns.Msg) (msg *dns.Msg, refresh bool) {
 	if c == nil {
-		return nil
+		return nil, false
 	}
 	key, ok := keyOf(q)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	s := c.shardFor(key)
 	now := c.now()
@@ -90,17 +113,23 @@ func (c *Cache) Get(q *dns.Msg) *dns.Msg {
 	el, ok := s.m[key]
 	if !ok {
 		s.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	e := el.Value.(*entry)
 	if !now.Before(e.expires) {
-		s.ll.Remove(el)
-		delete(s.m, key)
+		if !now.Before(e.expires.Add(c.cfg.StaleWindow)) { // past the stale window too
+			s.ll.Remove(el)
+			delete(s.m, key)
+		}
 		s.mu.Unlock()
-		return nil
+		return nil, false
 	}
 	s.ll.MoveToFront(el)
-	msg := e.msg.Copy()
+	e.hits++
+	if !e.prefetching && e.hits >= PrefetchHits && e.expires.Sub(now) < e.expires.Sub(e.stored)/PrefetchFrac {
+		e.prefetching, refresh = true, true
+	}
+	msg = e.msg.Copy()
 	stored := e.stored
 	s.mu.Unlock()
 
@@ -118,7 +147,55 @@ func (c *Cache) Get(q *dns.Msg) *dns.Msg {
 			}
 		}
 	}
+	return msg, refresh
+}
+
+// GetStale returns an expired entry still inside the stale window with every
+// TTL set to StaleTTL (RFC 8767), or nil.
+func (c *Cache) GetStale(q *dns.Msg) *dns.Msg {
+	if c == nil || c.cfg.StaleWindow <= 0 {
+		return nil
+	}
+	key, ok := keyOf(q)
+	if !ok {
+		return nil
+	}
+	s := c.shardFor(key)
+	now := c.now()
+	s.mu.Lock()
+	el, ok := s.m[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil
+	}
+	e := el.Value.(*entry)
+	if now.Before(e.expires) || !now.Before(e.expires.Add(c.cfg.StaleWindow)) {
+		s.mu.Unlock()
+		return nil
+	}
+	msg := e.msg.Copy()
+	s.mu.Unlock()
+	for _, sec := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range sec {
+			if rr.Header().Rrtype != dns.TypeOPT {
+				rr.Header().Ttl = StaleTTL
+			}
+		}
+	}
 	return msg
+}
+
+// Flush drops every entry.
+func (c *Cache) Flush() {
+	if c == nil {
+		return
+	}
+	for _, s := range c.shards {
+		s.mu.Lock()
+		s.ll.Init()
+		clear(s.m)
+		s.mu.Unlock()
+	}
 }
 
 // Put stores resp as the answer to q if it is cacheable.
@@ -216,4 +293,60 @@ func ttlOf(resp *dns.Msg) (uint32, bool) {
 		return 0, false
 	}
 	return min, true
+}
+
+type dumped struct {
+	Stored  int64  `json:"s"` // unix nanoseconds
+	Expires int64  `json:"e"`
+	Msg     []byte `json:"m"`
+}
+
+// Dump implements persist.Source. Entries stay until the end of the stale window.
+func (c *Cache) Dump() []persist.Item {
+	if c == nil {
+		return nil
+	}
+	var out []persist.Item
+	now := c.now()
+	for _, s := range c.shards {
+		s.mu.Lock()
+		for key, el := range s.m {
+			e := el.Value.(*entry)
+			hard := e.expires.Add(c.cfg.StaleWindow)
+			if !now.Before(hard) {
+				continue
+			}
+			wire, err := e.msg.Pack()
+			if err != nil {
+				continue
+			}
+			b, err := json.Marshal(dumped{e.stored.UnixNano(), e.expires.UnixNano(), wire})
+			if err == nil {
+				out = append(out, persist.Item{Key: key, Val: b, Exp: hard})
+			}
+		}
+		s.mu.Unlock()
+	}
+	return out
+}
+
+// Load implements persist.Source.
+func (c *Cache) Load(items []persist.Item) {
+	if c == nil {
+		return
+	}
+	for _, it := range items {
+		var d dumped
+		m := new(dns.Msg)
+		if json.Unmarshal(it.Val, &d) != nil || m.Unpack(d.Msg) != nil {
+			continue
+		}
+		e := &entry{key: it.Key, msg: m, stored: time.Unix(0, d.Stored), expires: time.Unix(0, d.Expires)}
+		s := c.shardFor(it.Key)
+		s.mu.Lock()
+		if _, ok := s.m[it.Key]; !ok && s.ll.Len() < s.cap {
+			s.m[it.Key] = s.ll.PushFront(e)
+		}
+		s.mu.Unlock()
+	}
 }

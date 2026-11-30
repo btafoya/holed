@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/miekg/dns"
+
 	"github.com/btafoya/holed/internal/filter"
 	"github.com/btafoya/holed/internal/gravity"
 	"github.com/btafoya/holed/internal/localdns"
@@ -33,7 +35,8 @@ type API struct {
 	Queries *sql.DB
 	Filter  *filter.Filter
 	Reload  func()
-	Token   string // bearer token; empty disables auth (bind to localhost only)
+	Status  func() any // resolver health for GET /api/status; nil = empty object
+	Token   string     // bearer token; empty disables auth (bind to localhost only)
 
 	mu       sync.Mutex
 	updating bool
@@ -44,6 +47,13 @@ type API struct {
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/stats", a.stats)
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, _ *http.Request) {
+		var v any = map[string]any{}
+		if a.Status != nil {
+			v = a.Status()
+		}
+		writeJSON(w, 200, v)
+	})
 	mux.HandleFunc("GET /api/queries", a.queries)
 	mux.HandleFunc("GET /api/blocking", a.getBlocking)
 	mux.HandleFunc("POST /api/blocking", a.setBlocking)
@@ -53,6 +63,7 @@ func (a *API) Handler() http.Handler {
 		writeJSON(w, 200, map[string]any{"updating": a.updating, "last": a.lastRun})
 	})
 	mux.HandleFunc("POST /api/gravity", a.updateGravity)
+	mux.HandleFunc("POST /api/adlists/{id}/update", a.updateAdlist)
 
 	for name, r := range resources {
 		mux.HandleFunc("GET /api/"+name, a.list(name, r))
@@ -158,7 +169,29 @@ func (a *API) setBlocking(w http.ResponseWriter, r *http.Request) {
 	a.getBlocking(w, r)
 }
 
-func (a *API) updateGravity(w http.ResponseWriter, _ *http.Request) {
+func (a *API) updateGravity(w http.ResponseWriter, _ *http.Request) { a.startUpdate(w, 0) }
+
+// updateAdlist re-downloads a single adlist: POST /api/adlists/{id}/update.
+func (a *API) updateAdlist(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		fail(w, 400, errors.New("bad adlist id"))
+		return
+	}
+	var n int
+	if err := a.Gravity.QueryRowContext(r.Context(), `SELECT count(*) FROM adlist WHERE id = ? AND enabled = 1`, id).Scan(&n); err != nil {
+		fail(w, 500, err)
+		return
+	}
+	if n == 0 {
+		fail(w, 404, errors.New("no enabled adlist with that id"))
+		return
+	}
+	a.startUpdate(w, id)
+}
+
+// startUpdate runs a gravity update in the background (id 0 = every list).
+func (a *API) startUpdate(w http.ResponseWriter, id int64) {
 	a.mu.Lock()
 	if a.updating {
 		a.mu.Unlock()
@@ -168,7 +201,7 @@ func (a *API) updateGravity(w http.ResponseWriter, _ *http.Request) {
 	a.updating = true
 	a.mu.Unlock()
 	go func() {
-		res, err := gravity.Update(context.Background(), a.Gravity, &gravity.Fetcher{}, nil)
+		res, err := gravity.UpdateList(context.Background(), a.Gravity, &gravity.Fetcher{}, nil, id)
 		a.mu.Lock()
 		a.updating = false
 		a.lastRun = time.Now().Format(time.RFC3339) + " ok"
@@ -269,6 +302,19 @@ var resources = map[string]resource{
 	"conditional": {"conditional_forward", func(ctx context.Context, a *API, in map[string]any) error {
 		return localdns.AddConditional(ctx, a.Gravity, str(in, "match"), str(in, "server"))
 	}},
+	// Negative trust anchor: {"domain":"example.com","hours":24}; hours omitted/0 = never expires.
+	"dnssec-skip": {"dnssec_skip", func(ctx context.Context, a *API, in map[string]any) error {
+		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(str(in, "domain"))), ".")
+		if _, ok := dns.IsDomainName(d); d == "" || !ok || strings.ContainsAny(d, " \t/") {
+			return errors.New("domain required")
+		}
+		var exp any
+		if h := num(in, "hours"); h > 0 {
+			exp = time.Now().Add(time.Duration(h) * time.Hour).Unix()
+		}
+		_, err := a.Gravity.ExecContext(ctx, `INSERT INTO dnssec_skip(domain, expires, comment) VALUES (?,?,?)`, d, exp, str(in, "comment"))
+		return err
+	}},
 }
 
 // junctions maps a resource to its group-membership table and id column.
@@ -280,7 +326,8 @@ var junctions = map[string][2]string{
 
 // listQueries overrides the default SELECT for resources that show more.
 var listQueries = map[string]string{
-	"clients": `SELECT c.*, COALESCE((SELECT group_concat(group_id) FROM client_by_group WHERE client_id = c.id), '') AS groups FROM client c ORDER BY id`,
+	"dnssec-skip": `SELECT id, domain, enabled, comment, CASE WHEN expires IS NULL THEN 'never' ELSE datetime(expires, 'unixepoch') END AS expires FROM dnssec_skip ORDER BY id`,
+	"clients":     `SELECT c.*, COALESCE((SELECT group_concat(group_id) FROM client_by_group WHERE client_id = c.id), '') AS groups FROM client c ORDER BY id`,
 }
 
 // setGroups replaces a row's group memberships: PUT {"groups":[0,2]}.

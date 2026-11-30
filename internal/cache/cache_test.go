@@ -106,3 +106,73 @@ func TestNilCache(t *testing.T) {
 		t.Fatal("nil cache must be a no-op")
 	}
 }
+
+func TestServeStaleWindow(t *testing.T) {
+	c := New(Config{Size: 100, StaleWindow: time.Hour})
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	q := query("a.example", dns.TypeA)
+	c.Put(q, answer(q, 60))
+	if c.GetStale(q) != nil {
+		t.Fatal("fresh entry is not stale")
+	}
+	now = now.Add(90 * time.Second)
+	if c.Get(q) != nil {
+		t.Fatal("expired entry served as fresh")
+	}
+	s := c.GetStale(q)
+	if s == nil || s.Answer[0].Header().Ttl != StaleTTL {
+		t.Fatalf("stale = %+v", s)
+	}
+	now = now.Add(2 * time.Hour)
+	if c.GetStale(q) != nil {
+		t.Fatal("served past the stale window")
+	}
+	if New(Config{Size: 10}).GetStale(q) != nil {
+		t.Fatal("stale disabled by default")
+	}
+}
+
+func TestPrefetchSignalsOncePopularAndNearExpiry(t *testing.T) {
+	c := New(Config{Size: 100})
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	q := query("a.example", dns.TypeA)
+	c.Put(q, answer(q, 100))
+	for i := range PrefetchHits {
+		if _, r := c.GetEx(q); r {
+			t.Fatalf("hit %d: refresh while far from expiry", i)
+		}
+	}
+	now = now.Add(95 * time.Second) // last 10% of 100s
+	if _, r := c.GetEx(q); !r {
+		t.Fatal("popular entry near expiry not flagged")
+	}
+	if _, r := c.GetEx(q); r {
+		t.Fatal("refresh flagged twice")
+	}
+	c.Put(q, answer(q, 100)) // refreshed: counters reset
+	now = now.Add(95 * time.Second)
+	if _, r := c.GetEx(q); r {
+		t.Fatal("unpopular entry flagged")
+	}
+}
+
+func TestFlushAndDumpLoad(t *testing.T) {
+	c := New(Config{Size: 100, StaleWindow: time.Hour})
+	q := query("a.example", dns.TypeA)
+	c.Put(q, answer(q, 300))
+	items := c.Dump()
+	if len(items) != 1 {
+		t.Fatalf("dump: %d items", len(items))
+	}
+	c2 := New(Config{Size: 100, StaleWindow: time.Hour})
+	c2.Load(items)
+	if got := c2.Get(q); got == nil || got.Answer[0].(*dns.A).A.String() != "1.2.3.4" {
+		t.Fatalf("restored = %+v", got)
+	}
+	c2.Flush()
+	if c2.Len() != 0 || c2.Get(q) != nil {
+		t.Fatal("flush left entries")
+	}
+}

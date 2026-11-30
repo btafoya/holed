@@ -5,51 +5,145 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>holed</title>
 <style>
-:root{--bg:#fff;--fg:#1b1f24;--mut:#667085;--line:#e4e7ec;--acc:#2563eb;--bad:#dc2626;--ok:#16a34a}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1318;--fg:#e6e8eb;--mut:#8b94a1;--line:#222a33;--acc:#60a5fa;--bad:#f87171;--ok:#4ade80}}
+:root{
+  --bg:#f6f7f8;--surface:#fff;--raised:#eef0f2;--line:rgba(15,20,25,.1);
+  --text:#14181b;--text2:#4b555e;--muted:#6b757e;
+  --accent:#0f766e;--on-accent:#fff;--bad:#b91c1c;
+  --sans:system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --ease:cubic-bezier(.2,0,0,1);
+}
+@media(prefers-color-scheme:dark){:root{
+  --bg:#0e1012;--surface:#15181b;--raised:#1c2024;--line:rgba(230,236,242,.09);
+  --text:#e8ecef;--text2:#a3acb4;--muted:#79838c;
+  --accent:#2dd4bf;--on-accent:#06201d;--bad:#f87171;
+}}
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
-header{display:flex;gap:16px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-h1{font-size:18px;margin:0}
-nav{display:flex;gap:4px;flex-wrap:wrap}
-nav button,button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
-nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
-main{padding:16px;max-width:1100px;margin:auto}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
-.card{border:1px solid var(--line);border-radius:8px;padding:12px}
-.card b{display:block;font-size:24px}.card span,.mut{color:var(--mut)}
+body{margin:0;background:var(--bg);color:var(--text);font:400 14px/20px var(--sans);-webkit-font-smoothing:antialiased}
+h1{font:500 20px/28px var(--sans);margin:0}
+h2{font:500 12px/16px var(--sans);color:var(--muted);margin:0 0 12px}
+.mono,td.mono,.fig{font-family:var(--mono)}
+.fig{font-variant-numeric:tabular-nums}
+
+.shell{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:100vh}
+aside{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:16px 12px;border-right:1px solid var(--line);background:var(--surface)}
+.logo{font:500 16px/24px var(--mono);padding:4px 12px 0;margin-bottom:24px;letter-spacing:0}
+nav{flex:1;overflow-y:auto}
+.grp{font-size:12px;line-height:16px;color:var(--muted);padding:0 12px;margin:24px 0 8px}
+.grp:first-child{margin-top:0}
+nav button{display:block;width:100%;height:32px;margin-bottom:2px;padding:0 12px;text-align:left;font:inherit;color:var(--text2);background:none;border:1px solid transparent;border-radius:8px;cursor:pointer;transition:background-color .12s var(--ease),color .12s var(--ease)}
+nav button:hover{background:var(--raised);color:var(--text)}
+nav button.on{background:var(--raised);border-color:var(--line);color:var(--text)}
+.state{border-top:1px solid var(--line);padding:16px 12px 4px;display:flex;flex-direction:column;gap:8px}
+.state .row{display:flex;align-items:center;gap:8px;color:var(--text2)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on,.s-forwarded .dot,.s-cached .dot,.s-local .dot{background:var(--accent)}
+.dot.bad,.s-blocked .dot,.s-failed .dot,.d-bogus .dot{background:var(--bad)}
+.s-stale .dot,.d-skipped .dot,.d-insecure .dot{background:transparent;box-shadow:inset 0 0 0 1.5px var(--muted)}
+.d-secure .dot{background:var(--accent)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:8px 24px;margin:0}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0;font-family:var(--mono);font-variant-numeric:tabular-nums;text-align:right}
+
+main{padding:32px;max-width:1280px;width:100%}
+.head{display:flex;align-items:baseline;gap:12px;margin-bottom:24px}
+.head span{color:var(--muted)}
+
+.btn,button.btn{font:inherit;height:32px;padding:0 12px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:8px;cursor:pointer;transition:background-color .12s var(--ease),border-color .12s var(--ease)}
+.btn:hover{background:var(--raised)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:500}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.quiet{border-color:transparent;background:none;color:var(--muted);padding:0 8px}
+.btn.quiet:hover{color:var(--bad);background:none}
+input,select{font:inherit;height:32px;padding:0 12px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:8px}
+input::placeholder{color:var(--muted)}
+input[type=checkbox]{height:auto;accent-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin-bottom:16px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px}
+.stat span{display:block;color:var(--muted);margin-bottom:4px}
+.stat b{font:500 28px/32px var(--mono);font-variant-numeric:tabular-nums}
+.chart{margin-bottom:16px}
+.chart .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:16px}
+.legend{display:flex;gap:16px;color:var(--text2);font-size:12px;line-height:16px}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:8px}
+canvas{display:block;width:100%;height:220px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.rank{list-style:none;margin:0;padding:0}
+.rank li{position:relative;display:flex;justify-content:space-between;gap:16px;padding:8px 0;border-bottom:1px solid var(--line)}
+.rank li:last-child{border-bottom:0}
+.rank .bar{position:absolute;left:0;bottom:0;height:2px;background:var(--text2);opacity:.5}
+.rank.bad .bar{background:var(--bad);opacity:.7}
+.rank .n{color:var(--text2);font-family:var(--mono);font-variant-numeric:tabular-nums}
+.rank .k{font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty{color:var(--muted);padding:8px 0}
+
+form.add{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.err{color:var(--bad);min-height:20px;margin:0 0 8px}
+.tablewrap{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);word-break:break-all}
-th{color:var(--mut);font-weight:500}
-.blocked{color:var(--bad)}.cached,.local{color:var(--ok)}
-input,select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 8px}
-form{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-canvas{width:100%;height:120px;margin-bottom:16px}
+th,td{text-align:left;padding:8px 16px;height:40px;border-bottom:1px solid var(--line);word-break:break-word}
+th{font-weight:400;font-size:12px;color:var(--muted);background:var(--surface)}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:var(--raised)}
+td.empty{text-align:left;color:var(--muted)}
+td.acts{white-space:nowrap;text-align:right}
+td.acts .btn{margin-left:8px}
+.btn:disabled{opacity:.6;cursor:default}
+.s-status{display:inline-flex;align-items:center;gap:8px}
+
+@media(max-width:800px){
+  .shell{grid-template-columns:1fr}
+  aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;gap:8px;border-right:0;border-bottom:1px solid var(--line);padding:12px 16px}
+  .logo{margin:0;padding:0}
+  nav{display:flex;gap:4px;overflow-x:auto;flex:1 1 100%;order:3}
+  nav button{width:auto;white-space:nowrap;margin:0}
+  .grp{display:none}
+  .state{border:0;padding:0;margin-left:auto;flex-direction:row;align-items:center}
+  main{padding:16px}
+  th,td{padding:8px 12px}
+}
 </style>
 </head>
 <body>
-<header>
-  <h1>holed</h1>
-  <nav id="nav"></nav>
-  <span style="flex:1"></span>
-  <span id="blk"></span>
-</header>
-<main id="main"></main>
+<div class="shell">
+  <aside>
+    <div class="logo">holed</div>
+    <nav id="nav"></nav>
+    <div class="state" id="blk"></div>
+  </aside>
+  <main id="main"></main>
+</div>
 <script>
+const groups = {
+  Overview: ['Dashboard', 'Queries'],
+  Filtering: ['Adlists', 'Domains', 'Groups', 'Clients'],
+  DNS: ['Local DNS', 'Conditional', 'DNSSEC'],
+};
 const tabs = {
   Dashboard: dashboard, Queries: queries,
-  Adlists: crud('adlists', ['address','comment'], ['id','address','number','status','comment']),
+  Adlists: crud('adlists', ['address','comment'], ['id','address','number','status','comment'],
+    {ph: {address:'https://example.com/hosts.txt'}, actions: [{label:'Update', path: id => `adlists/${id}/update`}], empty:'No adlists yet. Add a URL, then update gravity from the dashboard.'}),
   Domains: crud('domains', ['domain','type','comment'], ['id','type','domain','comment'],
-    {type:'<select name=type><option value=0>allow<option value=1 selected>deny<option value=2>regex allow<option value=3>regex deny</select>'}),
+    {inputs: {type:'<select name=type><option value=0>Allow<option value=1 selected>Deny<option value=2>Regex allow<option value=3>Regex deny</select>'},
+     ph: {domain:'ads.example.com'}, empty:'No custom rules. Allow and deny entries you add show up here.'}),
+  Groups: crud('groups', ['name','description'], ['id','name','description'], {empty:'Only the Default group exists.'}),
+  Clients: crud('clients', ['ip','groups','comment'], ['id','ip','groups','comment'],
+    {ph: {ip:'192.168.1.20 or 192.168.1.0/24', groups:'group ids, e.g. 0,1'}, empty:'No clients. Every device uses the Default group.'}),
   'Local DNS': crud('records', ['name','type','value','ttl'], ['id','name','type','value','ttl'],
-    {type:'<select name=type><option>A<option>AAAA<option>CNAME<option>PTR</select>'}),
-  Groups: crud('groups', ['name','description'], ['id','name','description']),
-  Clients: crud('clients', ['ip','groups','comment'], ['id','ip','groups','comment']),
-  Conditional: crud('conditional', ['match','server'], ['id','match','server']),
+    {inputs: {type:'<select name=type><option>A<option>AAAA<option>CNAME<option>PTR</select>'},
+     ph: {name:'nas.lan', value:'192.168.1.5', ttl:'ttl (seconds)'}, empty:'No local records.'}),
+  Conditional: crud('conditional', ['match','server'], ['id','match','server'],
+    {ph: {match:'lan or 192.168.1.0/24', server:'192.168.1.1:53'}, empty:'No conditional forwards.'}),
+  DNSSEC: crud('dnssec-skip', ['domain','hours','comment'], ['id','domain','expires','comment'],
+    {ph: {domain:'broken.example.com', hours:'expires in hours (blank = never)'}, intro: resolverCard,
+     empty:'No skipped names. A name added here, and everything below it, resolves without DNSSEC validation.'}),
 };
 const $ = s => document.querySelector(s), main = $('#main');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const num = n => Number(n).toLocaleString();
+const QTYPES = {1:'A',2:'NS',5:'CNAME',6:'SOA',12:'PTR',15:'MX',16:'TXT',28:'AAAA',33:'SRV',64:'SVCB',65:'HTTPS'};
 let timer;
 
 async function api(path, method = 'GET', body) {
@@ -62,42 +156,68 @@ async function api(path, method = 'GET', body) {
   return j;
 }
 
+$('#nav').innerHTML = Object.entries(groups).map(([g, items]) =>
+  `<div class=grp>${g}</div>` + items.map(n => `<button>${n}</button>`).join('')).join('');
+$('#nav').onclick = e => e.target.tagName === 'BUTTON' && show(e.target.textContent);
+
 function show(name) {
   clearInterval(timer);
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.textContent === name));
-  tabs[name]().catch(e => main.innerHTML = '<p class=blocked>' + esc(e.message) + '</p>');
+  main.innerHTML = '';
+  tabs[name]().catch(e => main.innerHTML = '<p class=err>' + esc(e.message) + '</p>');
 }
-$('#nav').innerHTML = Object.keys(tabs).map(n => `<button>${n}</button>`).join('');
-$('#nav').onclick = e => e.target.tagName === 'BUTTON' && show(e.target.textContent);
+// Resolver health card: mode, root reachability, cache sizes and 24 h DNSSEC outcomes.
+async function resolverCard() {
+  const [st, s] = await Promise.all([api('status'), api('stats')]);
+  const rec = st.recursive, d = s.dnssec || {};
+  const row = (k, v) => `<dt>${k}<dd>${v}</dd>`;
+  const roots = !rec ? 'n/a' : rec.roots_ok ? '<span class=dot style="display:inline-block;background:var(--accent)"></span> reachable' : '<span class=dot style="display:inline-block;background:var(--bad)"></span> unreachable';
+  return `<div class=cols style="margin-bottom:16px">
+    <div class=card><h2>Resolver</h2><dl class=kv>${row('Mode', esc(st.mode))}${row('DNSSEC', st.dnssec ? 'validating' : 'off')}${row('Root servers', roots)}
+      ${rec ? row('Delegations cached', num(rec.delegations)) : ''}${'keys' in st ? row('Zone keys cached', num(st.keys)) : ''}${row('Answers cached', num(st.answers))}</dl></div>
+    <div class=card><h2>DNSSEC answers, 24 h</h2><dl class=kv>${['secure','insecure','bogus','skipped'].map(k => row(k[0].toUpperCase() + k.slice(1), num(d[k] || 0))).join('')}</dl></div></div>`;
+}
+
+const head = (title, note = '') => `<div class=head><h1>${title}</h1><span>${note}</span></div>`;
 
 async function blocking() {
   const {enabled} = await api('blocking');
-  $('#blk').innerHTML = `${enabled ? 'Blocking on' : '<span class=blocked>Blocking off</span>'} <button id=tg>${enabled ? 'Disable 5m' : 'Enable'}</button>`;
+  $('#blk').innerHTML = `<div class=row><span class="dot ${enabled ? 'on' : 'bad'}"></span>${enabled ? 'Blocking on' : 'Blocking off'}</div>
+    <button class=btn id=tg>${enabled ? 'Pause for 5 minutes' : 'Resume blocking'}</button>`;
   $('#tg').onclick = async () => { await api('blocking', 'POST', enabled ? {enabled:false, seconds:300} : {enabled:true}); blocking(); };
 }
 
-const rows = (list, f) => list.length ? list.map(f).join('') : '<tr><td class=mut>none</td></tr>';
+const rank = (list, cls = '') => {
+  if (!list.length) return '<p class=empty>No queries in this period.</p>';
+  const max = Math.max(...list.map(c => c.count));
+  return `<ul class="rank ${cls}">` + list.map(c =>
+    `<li><span class=k title="${esc(c.name)}">${esc(c.name)}</span><span class=n>${num(c.count)}</span><i class=bar style="width:${(100 * c.count / max).toFixed(1)}%"></i></li>`).join('') + '</ul>';
+};
 
 async function dashboard() {
   const draw = async () => {
     const s = await api('stats');
-    const pct = s.total ? (100 * s.blocked / s.total).toFixed(1) : 0;
-    main.innerHTML = `
-    <div class=cards>
-      <div class=card><span>Queries (24h)</span><b>${s.total}</b></div>
-      <div class=card><span>Blocked</span><b class=blocked>${s.blocked}</b></div>
-      <div class=card><span>Blocked %</span><b>${pct}%</b></div>
-      <div class=card><span>Cached</span><b>${s.by_status.cached || 0}</b></div>
+    const pct = s.total ? (100 * s.blocked / s.total).toFixed(1) : '0.0';
+    main.innerHTML = head('Last 24 hours') + `
+    <div class=stats>
+      <div class="card stat"><span>Queries</span><b>${num(s.total)}</b></div>
+      <div class="card stat"><span>Blocked</span><b>${num(s.blocked)}</b></div>
+      <div class="card stat"><span>Blocked share</span><b>${pct}%</b></div>
+      <div class="card stat"><span>Served from cache</span><b>${num(s.by_status.cached || 0)}</b></div>
     </div>
-    <canvas id=cv></canvas>
-    <div class=grid2>
-      <div><h3>Top domains</h3><table>${rows(s.top_domains, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
-      <div><h3>Top blocked</h3><table>${rows(s.top_blocked, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
-      <div><h3>Top clients</h3><table>${rows(s.top_clients, c => `<tr><td>${esc(c.name)}<td>${c.count}`)}</table></div>
-      <div><h3>Gravity</h3><button id=gu>Update gravity</button> <span id=gs class=mut></span></div>
+    <div class="card chart">
+      <div class=top><h2 style="margin:0">Queries over time</h2>
+        <div class=legend><span><i style="background:var(--text2);opacity:.5"></i>Allowed</span><span><i style="background:var(--accent)"></i>Blocked</span></div></div>
+      <canvas id=cv></canvas>
+    </div>
+    <div class=cols>
+      <div class=card><h2>Top domains</h2>${rank(s.top_domains)}</div>
+      <div class=card><h2>Top blocked</h2>${rank(s.top_blocked, 'bad')}</div>
+      <div class=card><h2>Top clients</h2>${rank(s.top_clients)}</div>
+      <div class=card><h2>Gravity</h2><button class=btn id=gu>Update gravity</button> <p id=gs class=empty></p></div>
     </div>`;
     chart($('#cv'), s.timeline);
-    $('#gu').onclick = async () => { await api('gravity', 'POST', {}); $('#gs').textContent = 'running…'; };
+    $('#gu').onclick = async () => { await api('gravity', 'POST', {}); $('#gs').textContent = 'Updating…'; };
     const g = await api('gravity'); if (g.last) $('#gs').textContent = g.last;
   };
   await draw(); blocking();
@@ -105,50 +225,84 @@ async function dashboard() {
 }
 
 function chart(cv, tl) {
-  const w = cv.width = cv.clientWidth * devicePixelRatio, h = cv.height = 120 * devicePixelRatio, c = cv.getContext('2d');
-  const max = Math.max(1, ...tl.map(b => b.total)), bw = w / Math.max(tl.length, 1);
-  const css = getComputedStyle(document.body);
-  tl.forEach((b, i) => {
-    const th = h * b.total / max, bh = h * b.blocked / max;
-    c.fillStyle = css.getPropertyValue('--acc'); c.fillRect(i * bw + 1, h - th, bw - 2, th - bh);
-    c.fillStyle = css.getPropertyValue('--bad'); c.fillRect(i * bw + 1, h - bh, bw - 2, bh);
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const c = cv.getContext('2d'); c.scale(dpr, dpr);
+  const css = getComputedStyle(document.documentElement), v = n => css.getPropertyValue(n).trim();
+  const padL = 40, padB = 20, plotW = W - padL, plotH = H - padB;
+  const max = Math.max(1, ...tl.map(b => b.total));
+  c.font = '11px ' + v('--mono'); c.fillStyle = v('--muted'); c.strokeStyle = v('--line'); c.lineWidth = 1;
+  [0, .5, 1].forEach(f => { // grid + y labels
+    const y = Math.round(plotH - plotH * f) + .5;
+    c.beginPath(); c.moveTo(padL, y); c.lineTo(W, y); c.stroke();
+    c.textBaseline = f ? 'top' : 'bottom'; c.fillText(num(Math.round(max * f)), 0, f ? y : y - 2);
   });
+  // Bars sit at their real time: empty periods stay empty. Window is 24h in 48 buckets.
+  const now = Date.now() / 1000, t0 = now - WINDOW, bw = plotW * (WINDOW / 48) / WINDOW, gap = Math.min(2, bw / 4);
+  tl.forEach(b => {
+    const th = plotH * b.total / max, bh = plotH * b.blocked / max, x = padL + plotW * (b.start - t0) / WINDOW + gap / 2;
+    c.fillStyle = v('--text2'); c.globalAlpha = .5; c.fillRect(x, plotH - th, bw - gap, th - bh);
+    c.globalAlpha = 1; c.fillStyle = v('--accent'); c.fillRect(x, plotH - bh, bw - gap, bh);
+  });
+  c.fillStyle = v('--muted'); c.textBaseline = 'top';
+  c.textAlign = 'left'; c.fillText('24 h ago', padL, plotH + 6);
+  c.textAlign = 'right'; c.fillText('Now', W, plotH + 6);
 }
+const WINDOW = 86400; // seconds; matches the API's default stats window
 
 async function queries() {
-  main.innerHTML = `<form id=f><input name=domain placeholder="domain contains"><input name=client placeholder="client ip">
-    <select name=status><option value=0>any<option value=1>forwarded<option value=2>cached<option value=3>blocked<option value=4>local<option value=5>failed</select>
-    <button>Filter</button></form><table id=t></table>`;
+  main.innerHTML = head('Queries', 'Newest first, refreshes every 5 seconds') + `<form class=add id=f>
+    <input name=domain placeholder="Domain contains"><input name=client placeholder="Client IP">
+    <select name=status><option value=0>Any status<option value=1>Forwarded<option value=2>Cached<option value=3>Blocked<option value=4>Local<option value=5>Failed<option value=6>Stale</select>
+    <button class="btn primary">Filter</button></form><div class=tablewrap><table id=t></table></div>`;
   const draw = async () => {
     const p = new URLSearchParams(new FormData($('#f'))); p.set('limit', 200);
     const es = await api('queries?' + p);
-    $('#t').innerHTML = '<tr><th>Time<th>Client<th>Domain<th>Type<th>Status<th>ms' + rows(es, e =>
-      `<tr><td>${new Date(e.ts).toLocaleTimeString()}<td>${esc(e.client)}<td>${esc(e.domain)}<td>${e.qtype}<td class=${e.status_name}>${e.status_name}<td>${e.reply_ms.toFixed(1)}`);
+    $('#t').innerHTML = '<thead><tr><th>Time<th>Client<th>Domain<th>Type<th>Status<th>DNSSEC<th>Reply</thead><tbody>' + (es.length ? es.map(e =>
+      `<tr><td class="mono fig">${new Date(e.ts).toLocaleTimeString([], {hour12:false})}<td class=mono>${esc(e.client)}<td class=mono>${esc(e.domain)}<td class=mono>${QTYPES[e.qtype] || e.qtype}` +
+      `<td><span class="s-status s-${e.status_name}"><i class=dot></i>${e.status_name}</span><td>${e.dnssec_name ? `<span class="s-status d-${e.dnssec_name}"><i class=dot></i>${e.dnssec_name}</span>` : ''}<td class="mono fig">${e.reply_ms.toFixed(1)} ms`).join('')
+      : '<tr><td class=empty colspan=7>No queries match.') + '</tbody>';
   };
   $('#f').onsubmit = e => { e.preventDefault(); draw(); };
   await draw(); blocking();
   timer = setInterval(draw, 5000);
 }
 
-function crud(res, fields, cols, inputs = {}) {
+const TITLES = {adlists:'Adlists', domains:'Domains', groups:'Groups', clients:'Clients', records:'Local DNS', conditional:'Conditional forwarding', 'dnssec-skip':'DNSSEC skip list'};
+function crud(res, fields, cols, {inputs = {}, ph = {}, actions = [], intro, empty = 'Nothing here yet.'} = {}) {
   return async () => {
+    const pre = intro ? await intro() : '';
     const draw = async () => {
       const items = await api(res);
-      $('#t').innerHTML = '<tr>' + cols.map(c => `<th>${c}`).join('') + '<th>on<th>' + rows(items, i =>
-        '<tr>' + cols.map(c => `<td>${esc(i[c])}`).join('') +
-        `<td>${'enabled' in i ? `<input type=checkbox data-id=${i.id} ${i.enabled ? 'checked' : ''}>` : ''}<td><button data-del=${i.id}>×</button>`);
+      $('#t').innerHTML = '<thead><tr>' + cols.map(c => `<th>${c}`).join('') + '<th>Enabled<th></thead><tbody>' + (items.length ? items.map(i =>
+        '<tr>' + cols.map(c => `<td class=mono>${esc(i[c])}`).join('') +
+        `<td>${'enabled' in i ? `<input type=checkbox aria-label="Enabled" data-id=${i.id} ${i.enabled ? 'checked' : ''}>` : ''}` +
+        `<td class=acts>${actions.map((a, n) => `<button class=btn data-act=${n} data-id=${i.id}>${a.label}</button>`).join('')}<button class="btn quiet" data-del=${i.id}>Remove</button>`).join('')
+        : `<tr><td class=empty colspan=${cols.length + 2}>${empty}`) + '</tbody>';
     };
-    main.innerHTML = `<form id=f>${fields.map(f => inputs[f] || `<input name=${f} placeholder=${f}>`).join('')}<button>Add</button></form><p id=err class=blocked></p><table id=t></table>`;
+    main.innerHTML = head(TITLES[res]) + pre + `<form class=add id=f>${fields.map(f => inputs[f] || `<input name=${f} placeholder="${esc(ph[f] || f)}">`).join('')}<button class="btn primary">Add</button></form>
+      <p id=err class=err></p><div class=tablewrap><table id=t></table></div>`;
     $('#f').onsubmit = async e => {
       e.preventDefault();
       const d = Object.fromEntries(new FormData(e.target));
       if ('groups' in d) d.groups = d.groups.split(',').map(s => s.trim()).filter(Boolean).map(Number); // blank = Default
       if (res === 'clients' && !d.groups.length) delete d.groups;
-      for (const k of ['type','ttl']) if (k in d && /^\d+$/.test(d[k])) d[k] = +d[k];
+      for (const k of ['type','ttl','hours']) if (k in d && /^\d+$/.test(d[k])) d[k] = +d[k];
       try { await api(res, 'POST', d); e.target.reset(); $('#err').textContent = ''; draw(); } catch (x) { $('#err').textContent = x.message; }
     };
     $('#t').onclick = async e => {
-      if (e.target.dataset.del) { await api(`${res}/${e.target.dataset.del}`, 'DELETE'); draw(); }
+      if (e.target.dataset.act) {
+        const btn = e.target, a = actions[btn.dataset.act];
+        btn.disabled = true; btn.textContent = 'Updating…';
+        try {
+          await api(a.path(btn.dataset.id), 'POST', {});
+          let g; do { await new Promise(r => setTimeout(r, 500)); g = await api('gravity'); } while (g.updating); // wait for the background job
+          $('#err').textContent = /error|failed/.test(g.last) ? g.last : '';
+        } catch (x) { $('#err').textContent = x.message; }
+        draw();
+      } else if (e.target.dataset.del) {
+        try { await api(`${res}/${e.target.dataset.del}`, 'DELETE'); $('#err').textContent = ''; draw(); } catch (x) { $('#err').textContent = x.message; }
+      }
     };
     $('#t').onchange = e => api(`${res}/${e.target.dataset.id}`, 'PATCH', {enabled: e.target.checked});
     await draw(); blocking();

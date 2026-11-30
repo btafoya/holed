@@ -108,6 +108,28 @@ CREATE TABLE conditional_forward (
   comment TEXT,
   date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int))
 );
+`, `
+-- Negative trust anchors: names at or below domain skip DNSSEC validation
+-- until expires (unix seconds; NULL = never).
+CREATE TABLE dnssec_skip (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT NOT NULL UNIQUE,
+  expires INTEGER,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  comment TEXT,
+  date_added INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int))
+);
+`}
+
+// CacheMigrations is cache.db: a throwaway store for the resolver caches.
+var CacheMigrations = []string{`
+CREATE TABLE entry (
+  kind TEXT NOT NULL,
+  key TEXT NOT NULL,
+  val BLOB NOT NULL,
+  exp INTEGER NOT NULL,
+  PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
 `}
 
 // QueriesMigrations is holed's own query-log schema (clean design).
@@ -128,4 +150,7 @@ CREATE TABLE queries (
 CREATE INDEX queries_ts ON queries(ts);
 CREATE INDEX queries_domain ON queries(domain);
 CREATE INDEX queries_client ON queries(client);
+`, `
+-- DNSSEC outcome: 0 n/a, 1 secure, 2 insecure, 3 bogus, 4 skipped.
+ALTER TABLE queries ADD COLUMN dnssec INTEGER NOT NULL DEFAULT 0;
 `}

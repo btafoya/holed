@@ -31,7 +31,9 @@ func TestInvalid(t *testing.T) {
 		"unknown field": "bogus=1\n",
 		"bad mode":      "[blocking]\nmode=\"x\"\n",
 		"bad listen":    "[dns]\nlisten=[\"nope\"]\n",
-		"no upstream":   "[dns]\nupstreams=[]\n",
+		"no upstream":   "[dns]\nmode=\"forward\"\nupstreams=[]\n",
+		"hybrid no ups": "[dns]\nmode=\"hybrid\"\n",
+		"bad skip":      "[dns]\ndnssec_skip=[\"not a domain\"]\n",
 	}
 	for name, body := range cases {
 		p := filepath.Join(t.TempDir(), "c.toml")
@@ -51,5 +53,18 @@ func TestExampleConfigParses(t *testing.T) {
 	}
 	if time.Duration(c.Storage.Retention) != 91*24*time.Hour || time.Duration(c.DNS.Cache.MaxTTL) != 24*time.Hour {
 		t.Fatalf("durations not parsed: %+v", c)
+	}
+}
+
+func TestDefaultsAreRecursiveWithDNSSEC(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DNS.Mode != "recursive" || !c.DNS.DNSSEC || len(c.DNS.Upstreams) != 0 {
+		t.Fatalf("defaults: mode=%q dnssec=%v upstreams=%v", c.DNS.Mode, c.DNS.DNSSEC, c.DNS.Upstreams)
+	}
+	if c.DNS.Cache.StaleWindow == 0 || c.Storage.CacheDB == "" {
+		t.Fatalf("stale/cache db defaults missing: %+v", c)
 	}
 }

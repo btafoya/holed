@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/btafoya/holed/internal/persist"
 )
 
 // RootAnchors are the IANA root zone trust anchors (KSK-2017 and KSK-2024).
@@ -19,12 +22,19 @@ var RootAnchors = []*dns.DS{
 
 var errInsecure = errors.New("zone is insecure")
 
+// ErrBogus marks a validation failure (as opposed to an upstream failure).
+var ErrBogus = errors.New("dnssec bogus")
+
+// errUpstream marks failures to fetch data, which are not validation failures.
+var errUpstream = errors.New("upstream failure")
+
 // Validator performs DNSSEC validation on answers from Inner. Secure answers
 // get the AD bit; bogus answers return an error (SERVFAIL); answers from
 // unsigned zones pass through unvalidated. Queries with CD set skip validation.
 type Validator struct {
 	Inner   Resolver
 	Anchors []*dns.DS // default RootAnchors
+	NTA     *NTA      // names below these skip validation
 	Now     func() time.Time
 
 	mu   sync.Mutex
@@ -58,25 +68,38 @@ func (v *Validator) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	if o := q.IsEdns0(); o != nil {
 		clientDO = o.Do()
 	}
+	ctx = withBudget(ctx)
 	q2 := q.Copy()
 	if o := q2.IsEdns0(); o != nil {
 		o.SetDo()
 	} else {
 		q2.SetEdns0(1232, true)
 	}
-	resp, err := v.Inner.Resolve(ctx, q2)
+	resp, err := v.inner(ctx, q2)
 	if err != nil {
 		return nil, err
 	}
 	sec, err := v.validate(ctx, resp, q.Question[0])
 	if err != nil {
-		return nil, fmt.Errorf("dnssec: %s: %w", q.Question[0].Name, err)
+		if errors.Is(err, errUpstream) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("dnssec: %s: %w: %w", q.Question[0].Name, ErrBogus, err)
 	}
 	resp.AuthenticatedData = sec
 	if !clientDO {
 		StripDNSSEC(resp)
 	}
 	return resp, nil
+}
+
+// inner resolves q through Inner, tagging failures as upstream failures.
+func (v *Validator) inner(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	m, err := v.Inner.Resolve(ctx, q)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errUpstream, err)
+	}
+	return m, nil
 }
 
 func labels(n string) int { return dns.CountLabel(dns.CanonicalName(n)) }
@@ -163,6 +186,9 @@ func (v *Validator) verify(ctx context.Context, s *rrset) error {
 // broken chain.
 func (v *Validator) zoneInsecure(ctx context.Context, name string) (bool, error) {
 	name = dns.CanonicalName(name)
+	if v.NTA.Match(name) {
+		return true, nil
+	}
 	parts := dns.SplitDomainName(name)
 	for i := len(parts) - 1; i >= 0; i-- {
 		n := dns.Fqdn(strings.Join(parts[i:], "."))
@@ -257,7 +283,7 @@ func (v *Validator) zoneKeys(ctx context.Context, zone string) ([]*dns.DNSKEY, e
 	q := new(dns.Msg)
 	q.SetQuestion(zone, dns.TypeDNSKEY)
 	q.SetEdns0(1232, true)
-	resp, err := v.Inner.Resolve(ctx, q)
+	resp, err := v.inner(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -328,7 +354,7 @@ func (v *Validator) dsFor(ctx context.Context, name string) (dsEntry, error) {
 	q := new(dns.Msg)
 	q.SetQuestion(name, dns.TypeDS)
 	q.SetEdns0(1232, true)
-	resp, err := v.Inner.Resolve(ctx, q)
+	resp, err := v.inner(ctx, q)
 	if err != nil {
 		return dsEntry{}, err
 	}
@@ -389,4 +415,111 @@ func (v *Validator) signerInsecure(ctx context.Context, ns []dns.RR) (bool, erro
 		}
 	}
 	return false, nil
+}
+
+// Sizes returns the number of cached zone key sets and DS entries.
+func (v *Validator) Sizes() (keys, ds int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.keys), len(v.ds)
+}
+
+// Sources returns the validator's persistable caches, keyed by kind.
+func (v *Validator) Sources() map[string]persist.Source {
+	return map[string]persist.Source{"keys": keySource{v}, "ds": dsSource{v}}
+}
+
+type rrJSON struct {
+	Cut bool     `json:"cut,omitempty"`
+	RRs []string `json:"rrs"`
+}
+
+func parseRRs(ss []string) []dns.RR {
+	var out []dns.RR
+	for _, s := range ss {
+		if rr, err := dns.NewRR(s); err == nil {
+			out = append(out, rr)
+		}
+	}
+	return out
+}
+
+type keySource struct{ v *Validator }
+
+func (s keySource) Dump() []persist.Item {
+	s.v.mu.Lock()
+	defer s.v.mu.Unlock()
+	var out []persist.Item
+	for z, e := range s.v.keys {
+		j := rrJSON{}
+		for _, k := range e.keys {
+			j.RRs = append(j.RRs, k.String())
+		}
+		if b, err := json.Marshal(j); err == nil && s.v.now().Before(e.exp) {
+			out = append(out, persist.Item{Key: z, Val: b, Exp: e.exp})
+		}
+	}
+	return out
+}
+
+func (s keySource) Load(items []persist.Item) {
+	s.v.mu.Lock()
+	defer s.v.mu.Unlock()
+	if s.v.keys == nil {
+		s.v.keys = map[string]keyEntry{}
+	}
+	for _, it := range items {
+		var j rrJSON
+		if json.Unmarshal(it.Val, &j) != nil {
+			continue
+		}
+		var keys []*dns.DNSKEY
+		for _, rr := range parseRRs(j.RRs) {
+			if k, ok := rr.(*dns.DNSKEY); ok {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) > 0 {
+			s.v.keys[it.Key] = keyEntry{keys, it.Exp}
+		}
+	}
+}
+
+type dsSource struct{ v *Validator }
+
+func (s dsSource) Dump() []persist.Item {
+	s.v.mu.Lock()
+	defer s.v.mu.Unlock()
+	var out []persist.Item
+	for n, e := range s.v.ds {
+		j := rrJSON{Cut: e.isCut}
+		for _, d := range e.ds {
+			j.RRs = append(j.RRs, d.String())
+		}
+		if b, err := json.Marshal(j); err == nil && s.v.now().Before(e.exp) {
+			out = append(out, persist.Item{Key: n, Val: b, Exp: e.exp})
+		}
+	}
+	return out
+}
+
+func (s dsSource) Load(items []persist.Item) {
+	s.v.mu.Lock()
+	defer s.v.mu.Unlock()
+	if s.v.ds == nil {
+		s.v.ds = map[string]dsEntry{}
+	}
+	for _, it := range items {
+		var j rrJSON
+		if json.Unmarshal(it.Val, &j) != nil {
+			continue
+		}
+		e := dsEntry{isCut: j.Cut, exp: it.Exp}
+		for _, rr := range parseRRs(j.RRs) {
+			if d, ok := rr.(*dns.DS); ok {
+				e.ds = append(e.ds, d)
+			}
+		}
+		s.v.ds[it.Key] = e
+	}
 }
