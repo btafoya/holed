@@ -153,4 +153,14 @@ CREATE INDEX queries_client ON queries(client);
 `, `
 -- DNSSEC outcome: 0 n/a, 1 secure, 2 insecure, 3 bogus, 4 skipped.
 ALTER TABLE queries ADD COLUMN dnssec INTEGER NOT NULL DEFAULT 0;
+`, `
+-- The dashboard aggregates by time window. These covering indexes let each of its
+-- queries read only an index range; the plain ts and domain indexes made the
+-- planner scan the whole table. queries_client stays for exact client filters.
+DROP INDEX queries_ts;
+DROP INDEX queries_domain;
+CREATE INDEX queries_ts_status ON queries(ts, status, dnssec);
+CREATE INDEX queries_ts_domain ON queries(ts, status, domain);
+CREATE INDEX queries_ts_client ON queries(ts, client);
+ANALYZE;
 `}

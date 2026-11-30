@@ -17,6 +17,8 @@
 #   Load queries show up in that instance's query log (it drops entries when overloaded).
 #
 # Env: RATES (1000,2500,5000,10000,20000,35000,50000)  STEP (8s)  WORKERS (64)
+#      HOT distinct hot names (1000). Against a recursive holed each one is a real lookup
+#      of a nonexistent name under .test, so use a small HOT (e.g. 20) with TARGET.
 #      MIX hot,miss,blocked weights (70,20,10; 80,0,20 with TARGET)
 #      PID holed pid for RSS (auto-detected with TARGET if one holed is running)
 #      CACHE_SIZE, DNS_PORT, STUB_PORT: self-contained mode only (10000, 15300, 15399)
@@ -99,7 +101,7 @@ echo
 echo "server $server | mix hot,miss,blocked = $MIX | $WORKERS workers | $STEP per step"
 echo "(loss/servfail are the signals; the query log drops entries when overloaded by design)"
 echo
-args=(run -server "$server" -rates "$RATES" -step "$STEP" -workers "$WORKERS" -mix "$MIX" -pid "${holed:-0}")
+args=(run -server "$server" -rates "$RATES" -step "$STEP" -workers "$WORKERS" -mix "$MIX" -hot "${HOT:-1000}" -pid "${holed:-0}")
 [ -n "$BLOCKED_FILE" ] && args+=(-blocked "$BLOCKED_FILE")
 "$tmp/dnsload" "${args[@]}"
 echo

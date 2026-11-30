@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // Query status values stored in queries.status.
@@ -236,86 +238,66 @@ type Stats struct {
 // Summary computes Stats for queries since `since`, with the timeline split
 // into buckets of the given width.
 func Summary(ctx context.Context, db *sql.DB, since time.Time, bucket time.Duration, top int) (Stats, error) {
-	st := Stats{ByStatus: map[string]int64{}, DNSSEC: map[string]int64{}}
+	st := Stats{ByStatus: map[string]int64{}, DNSSEC: map[string]int64{}, Timeline: []Bucket{}}
 	ms := since.UnixMilli()
-	dr, err := db.QueryContext(ctx, `SELECT dnssec, COUNT(*) FROM queries WHERE ts >= ? AND dnssec > 0 GROUP BY dnssec`, ms)
-	if err != nil {
-		return st, err
-	}
-	for dr.Next() {
-		var d int
-		var n int64
-		if err := dr.Scan(&d, &n); err != nil {
-			dr.Close()
-			return st, err
-		}
-		st.DNSSEC[dnssecNames[d]] = n
-	}
-	dr.Close()
-	rows, err := db.QueryContext(ctx, `SELECT status, COUNT(*) FROM queries WHERE ts >= ? GROUP BY status`, ms)
-	if err != nil {
-		return st, err
-	}
-	for rows.Next() {
-		var s int
-		var n int64
-		if err := rows.Scan(&s, &n); err != nil {
-			rows.Close()
-			return st, err
-		}
-		st.ByStatus[StatusName(s)] = n
-		st.Total += n
-		if s == Blocked {
-			st.Blocked = n
-		}
-	}
-	rows.Close()
-
-	topq := func(col string, where string) ([]Count, error) {
-		r, err := db.QueryContext(ctx, `SELECT `+col+`, COUNT(*) c FROM queries WHERE ts >= ? `+where+
-			` GROUP BY `+col+` ORDER BY c DESC LIMIT ?`, ms, top)
-		if err != nil {
-			return nil, err
-		}
-		defer r.Close()
-		out := []Count{}
-		for r.Next() {
-			var c Count
-			if err := r.Scan(&c.Name, &c.Count); err != nil {
-				return nil, err
-			}
-			out = append(out, c)
-		}
-		return out, r.Err()
-	}
-	if st.TopDomains, err = topq("domain", "AND status != 3"); err != nil {
-		return st, err
-	}
-	if st.TopBlocked, err = topq("domain", "AND status = 3"); err != nil {
-		return st, err
-	}
-	if st.TopClients, err = topq("client", ""); err != nil {
-		return st, err
-	}
-
 	bms := bucket.Milliseconds()
 	if bms <= 0 {
 		bms = 600000
 	}
-	r, err := db.QueryContext(ctx, `SELECT (ts/?)*? b, COUNT(*), SUM(status=3) FROM queries WHERE ts >= ? GROUP BY b ORDER BY b`, bms, bms, ms)
-	if err != nil {
-		return st, err
-	}
-	defer r.Close()
-	st.Timeline = []Bucket{}
-	for r.Next() {
-		var b Bucket
-		var start int64
-		if err := r.Scan(&start, &b.Total, &b.Blocked); err != nil {
-			return st, err
+	// Each query reads only covering indexes (see QueriesMigrations) and the
+	// four run in parallel; they write disjoint fields of st.
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { // one pass: totals, DNSSEC outcomes and the timeline
+		rows, err := db.QueryContext(ctx, `SELECT (ts/?1)*?1 b, status, dnssec, COUNT(*) FROM queries INDEXED BY queries_ts_status
+			WHERE ts >= ?2 GROUP BY b, status, dnssec ORDER BY b`, bms, ms)
+		if err != nil {
+			return err
 		}
-		b.Start = start / 1000
-		st.Timeline = append(st.Timeline, b)
+		defer rows.Close()
+		for rows.Next() {
+			var start, n int64
+			var s, d int
+			if err := rows.Scan(&start, &s, &d, &n); err != nil {
+				return err
+			}
+			st.ByStatus[StatusName(s)] += n
+			st.Total += n
+			if d > 0 {
+				st.DNSSEC[dnssecNames[d]] += n
+			}
+			if len(st.Timeline) == 0 || st.Timeline[len(st.Timeline)-1].Start != start/1000 {
+				st.Timeline = append(st.Timeline, Bucket{Start: start / 1000})
+			}
+			b := &st.Timeline[len(st.Timeline)-1]
+			b.Total += n
+			if s == Blocked {
+				b.Blocked += n
+				st.Blocked += n
+			}
+		}
+		return rows.Err()
+	})
+	topq := func(dst *[]Count, idx, col, where string) {
+		g.Go(func() error {
+			r, err := db.QueryContext(ctx, `SELECT `+col+`, COUNT(*) c FROM queries INDEXED BY `+idx+` WHERE ts >= ? `+where+
+				` GROUP BY `+col+` ORDER BY c DESC LIMIT ?`, ms, top)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			*dst = []Count{}
+			for r.Next() {
+				var c Count
+				if err := r.Scan(&c.Name, &c.Count); err != nil {
+					return err
+				}
+				*dst = append(*dst, c)
+			}
+			return r.Err()
+		})
 	}
-	return st, r.Err()
+	topq(&st.TopDomains, "queries_ts_domain", "domain", "AND status != 3")
+	topq(&st.TopBlocked, "queries_ts_domain", "domain", "AND status = 3")
+	topq(&st.TopClients, "queries_ts_client", "client", "")
+	return st, g.Wait()
 }

@@ -48,6 +48,11 @@ nav button.on{background:var(--raised);border-color:var(--line);color:var(--text
 main{padding:32px;max-width:1280px;width:100%}
 .head{display:flex;align-items:baseline;gap:12px;margin-bottom:24px}
 .head span{color:var(--muted)}
+.head span:has(.seg){margin-left:auto}
+.seg{display:inline-flex;gap:2px;padding:2px;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+.seg button{font:inherit;font-family:var(--mono);height:28px;padding:0 10px;color:var(--text2);background:none;border:0;border-radius:8px;cursor:pointer}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:var(--raised);color:var(--text)}
 
 .btn,button.btn{font:inherit;height:32px;padding:0 12px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:8px;cursor:pointer;transition:background-color .12s var(--ease),border-color .12s var(--ease)}
 .btn:hover{background:var(--raised)}
@@ -194,11 +199,16 @@ const rank = (list, cls = '') => {
     `<li><span class=k title="${esc(c.name)}">${esc(c.name)}</span><span class=n>${num(c.count)}</span><i class=bar style="width:${(100 * c.count / max).toFixed(1)}%"></i></li>`).join('') + '</ul>';
 };
 
+const RANGES = {'15m':[900,'15 minutes'], '30m':[1800,'30 minutes'], '1h':[3600,'1 hour'], '6h':[21600,'6 hours'], '12h':[43200,'12 hours'], '24h':[86400,'24 hours']};
+let range = '24h';
+try { const r = localStorage.getItem('holed-range'); if (r in RANGES) range = r; } catch {}
+
 async function dashboard() {
   const draw = async () => {
-    const s = await api('stats');
+    const s = await api('stats?window=' + range);
     const pct = s.total ? (100 * s.blocked / s.total).toFixed(1) : '0.0';
-    main.innerHTML = head('Last 24 hours') + `
+    const seg = `<div class=seg id=rg role=group aria-label="Time range">${Object.keys(RANGES).map(k => `<button class="${k === range ? 'on' : ''}" data-r=${k}>${k}</button>`).join('')}</div>`;
+    main.innerHTML = head('Last ' + RANGES[range][1], seg) + `
     <div class=stats>
       <div class="card stat"><span>Queries</span><b>${num(s.total)}</b></div>
       <div class="card stat"><span>Blocked</span><b>${num(s.blocked)}</b></div>
@@ -216,7 +226,13 @@ async function dashboard() {
       <div class=card><h2>Top clients</h2>${rank(s.top_clients)}</div>
       <div class=card><h2>Gravity</h2><button class=btn id=gu>Update gravity</button> <p id=gs class=empty></p></div>
     </div>`;
-    chart($('#cv'), s.timeline);
+    chart($('#cv'), s.timeline, RANGES[range][0]);
+    $('#rg').onclick = e => {
+      if (!e.target.dataset.r) return;
+      range = e.target.dataset.r;
+      try { localStorage.setItem('holed-range', range); } catch {}
+      draw();
+    };
     $('#gu').onclick = async () => { await api('gravity', 'POST', {}); $('#gs').textContent = 'Updating…'; };
     const g = await api('gravity'); if (g.last) $('#gs').textContent = g.last;
   };
@@ -224,7 +240,7 @@ async function dashboard() {
   timer = setInterval(draw, 15000);
 }
 
-function chart(cv, tl) {
+function chart(cv, tl, win) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   cv.width = W * dpr; cv.height = H * dpr;
   const c = cv.getContext('2d'); c.scale(dpr, dpr);
@@ -237,18 +253,20 @@ function chart(cv, tl) {
     c.beginPath(); c.moveTo(padL, y); c.lineTo(W, y); c.stroke();
     c.textBaseline = f ? 'top' : 'bottom'; c.fillText(num(Math.round(max * f)), 0, f ? y : y - 2);
   });
-  // Bars sit at their real time: empty periods stay empty. Window is 24h in 48 buckets.
-  const now = Date.now() / 1000, t0 = now - WINDOW, bw = plotW * (WINDOW / 48) / WINDOW, gap = Math.min(2, bw / 4);
+  // Bars sit at their real time: empty periods stay empty. The window is split into 48 buckets, and the
+  // axis runs one bucket past "now" so the current (partial) bucket, which starts before now, fits.
+  const now = Date.now() / 1000, t0 = now - win, span = win * 49 / 48, bw = plotW * (win / 48) / span, gap = Math.min(2, bw / 4);
   tl.forEach(b => {
-    const th = plotH * b.total / max, bh = plotH * b.blocked / max, x = padL + plotW * (b.start - t0) / WINDOW + gap / 2;
-    c.fillStyle = v('--text2'); c.globalAlpha = .5; c.fillRect(x, plotH - th, bw - gap, th - bh);
-    c.globalAlpha = 1; c.fillStyle = v('--accent'); c.fillRect(x, plotH - bh, bw - gap, bh);
+    const th = plotH * b.total / max, bh = plotH * b.blocked / max, x0 = padL + plotW * (b.start - t0) / span + gap / 2;
+    const x = Math.max(x0, padL), w = bw - gap - (x - x0); // the oldest bucket may start before the axis
+    if (w <= 0) return;
+    c.fillStyle = v('--text2'); c.globalAlpha = .5; c.fillRect(x, plotH - th, w, th - bh);
+    c.globalAlpha = 1; c.fillStyle = v('--accent'); c.fillRect(x, plotH - bh, w, bh);
   });
   c.fillStyle = v('--muted'); c.textBaseline = 'top';
-  c.textAlign = 'left'; c.fillText('24 h ago', padL, plotH + 6);
+  c.textAlign = 'left'; c.fillText(Object.values(RANGES).find(r => r[0] === win)[1] + ' ago', padL, plotH + 6);
   c.textAlign = 'right'; c.fillText('Now', W, plotH + 6);
 }
-const WINDOW = 86400; // seconds; matches the API's default stats window
 
 async function queries() {
   main.innerHTML = head('Queries', 'Newest first, refreshes every 5 seconds') + `<form class=add id=f>
