@@ -9,6 +9,13 @@ default), gravity blocklists + allow/deny/regex rules + exempt devices,
 local DNS records / hosts files / conditional forwarding, async query log,
 REST API + embedded web UI, DoT and DoH listeners.
 
+## Install
+
+- **NixOS:** import `packaging/nix/module.nix`; see [docs/nixos.md](docs/nixos.md).
+- **systemd:** build with `go build ./cmd/holed`, install to `/usr/local/bin/holed`, copy
+  `packaging/holed.service` to `/etc/systemd/system/` and `packaging/holed.example.toml` to `/etc/holed/holed.toml`.
+- **Manual:** `holed -config holed.toml` (`-check` validates the config).
+
 ## Default: recursive, no third-party resolver
 
 Out of the box holed resolves names itself, starting at the root servers, and
