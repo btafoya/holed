@@ -39,17 +39,33 @@ func TestAPIBindAndAllowNets(t *testing.T) {
 	}
 }
 
+func TestACMEConfig(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.toml")
+	os.WriteFile(p, []byte("[tls]\ndot=\":853\"\ndoh=\":443\"\n[tls.acme]\ndomains=[\"dns.example.com\"]\ntoken=\"t\"\n"), 0o600)
+	c, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TLS.ACME.Dir != "acme" || len(c.TLS.ACME.Resolvers) == 0 {
+		t.Fatalf("acme defaults lost: %+v", c.TLS.ACME)
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	cases := map[string]string{
-		"unknown field": "bogus=1\n",
-		"bad mode":      "[blocking]\nmode=\"x\"\n",
-		"bad listen":    "[dns]\nlisten=[\"nope\"]\n",
-		"no upstream":   "[dns]\nmode=\"forward\"\nupstreams=[]\n",
-		"hybrid no ups": "[dns]\nmode=\"hybrid\"\n",
-		"bad skip":      "[dns]\ndnssec_skip=[\"not a domain\"]\n",
-		"bad allow":     "[dns]\nallow_nets=[\"nope\"]\n",
-		"open api":      "[api]\nlisten=\":8080\"\n",
-		"lan api":       "[api]\nlisten=\"192.168.1.2:8080\"\n",
+		"unknown field":    "bogus=1\n",
+		"bad mode":         "[blocking]\nmode=\"x\"\n",
+		"bad listen":       "[dns]\nlisten=[\"nope\"]\n",
+		"no upstream":      "[dns]\nmode=\"forward\"\nupstreams=[]\n",
+		"hybrid no ups":    "[dns]\nmode=\"hybrid\"\n",
+		"bad skip":         "[dns]\ndnssec_skip=[\"not a domain\"]\n",
+		"bad allow":        "[dns]\nallow_nets=[\"nope\"]\n",
+		"open api":         "[api]\nlisten=\":8080\"\n",
+		"lan api":          "[api]\nlisten=\"192.168.1.2:8080\"\n",
+		"acme no token":    "[tls]\ndot=\":853\"\n[tls.acme]\ndomains=[\"dns.example.com\"]\n",
+		"api doh no doh":   "[api]\ndoh=true\ntoken=\"t\"\n",
+		"api doh no token": "[tls]\ndoh=\":443\"\ncert=\"c\"\nkey=\"k\"\n[api]\ndoh=true\n",
+		"dot no cert":      "[tls]\ndot=\":853\"\n",
 	}
 	for name, body := range cases {
 		p := filepath.Join(t.TempDir(), "c.toml")

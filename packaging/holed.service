@@ -8,6 +8,7 @@ ExecStart=/usr/local/bin/holed -config /etc/holed/holed.toml
 ExecReload=/bin/kill -HUP $MAINPID
 DynamicUser=yes
 StateDirectory=holed
+WorkingDirectory=/var/lib/holed
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes

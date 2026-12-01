@@ -30,17 +30,26 @@ ipv4 = "0.0.0.0"
 ipv6 = "::"
 
 [storage]
-gravity_db = "/var/lib/holed/gravity.db"
-queries_db = "/var/lib/holed/queries.db"
-cache_db = "/var/lib/holed/cache.db"  # resolver caches; safe to delete, "" disables
+gravity_db = "gravity.db"   # defaults are relative to the working directory; set absolute paths if you prefer
+queries_db = "queries.db"
+cache_db = "cache.db"       # resolver caches; safe to delete, "" disables
 retention = "2184h" # 91 days
 
 [api]
 listen = "127.0.0.1:8080"   # "" disables API and web UI
 token = ""                  # set this before binding to anything but localhost
+doh = false                 # true: also serve the UI/API at / on the tls.doh listener (HTTPS); needs token
 
 # [tls]                     # enables DoT / DoH; SIGHUP reloads the certificate
 # cert = "/etc/holed/cert.pem"
 # key = "/etc/holed/key.pem"
 # dot = ":853"
 # doh = ":443"
+#
+# [tls.acme]                # instead of cert/key: Let's Encrypt via DNS-01 on Cloudflare, renewed automatically
+# domains = ["dns.example.com"]   # must resolve to this host for your clients (add a local record)
+# email = "you@example.com"
+# token = "..."             # Cloudflare API token: Zone:Read + DNS:Edit on that zone (secret)
+# staging = false           # true while testing (untrusted certs, no rate limits)
+# dir = "acme"              # account key + certificate
+# resolvers = ["1.1.1.1:53", "9.9.9.9:53"]  # ACME zone lookups only; must not be holed itself

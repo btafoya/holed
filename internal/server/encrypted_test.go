@@ -50,7 +50,7 @@ func TestDoTAndDoH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	doh, err := s.ListenDoH("127.0.0.1:0", cfg)
+	doh, err := s.ListenDoH("127.0.0.1:0", cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

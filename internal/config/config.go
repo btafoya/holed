@@ -83,6 +83,7 @@ type API struct {
 	Listen string `toml:"listen"`
 	// Token, if set, is required as "Authorization: Bearer <token>" on /api.
 	Token string `toml:"token"`
+	DoH   bool   `toml:"doh"` // also serve the UI/API on the tls.doh listener (HTTPS, same certificate); token required
 }
 
 // TLS configures the encrypted DNS listeners. DoT and DoH are host:port
@@ -92,6 +93,18 @@ type TLS struct {
 	Key  string `toml:"key"`
 	DoT  string `toml:"dot"` // DNS over TLS, e.g. ":853"
 	DoH  string `toml:"doh"` // DNS over HTTPS at /dns-query, e.g. ":443"
+	ACME ACME   `toml:"acme"`
+}
+
+// ACME obtains and renews a Let's Encrypt certificate (DNS-01 via Cloudflare)
+// when Domains is set; Cert and Key are then not needed.
+type ACME struct {
+	Domains   []string `toml:"domains"`
+	Email     string   `toml:"email"`
+	Token     string   `toml:"token"`     // Cloudflare API token: Zone:Read + DNS:Edit
+	Dir       string   `toml:"dir"`       // account key and certificate; default "acme"
+	Staging   bool     `toml:"staging"`   // Let's Encrypt staging CA
+	Resolvers []string `toml:"resolvers"` // for the ACME zone lookup; must not be holed itself
 }
 
 // Default returns the built-in defaults.
@@ -113,6 +126,7 @@ func Default() Config {
 			Retention: Duration(91 * 24 * time.Hour),
 		},
 		API: API{Listen: "127.0.0.1:8080"},
+		TLS: TLS{ACME: ACME{Dir: "acme", Resolvers: []string{"1.1.1.1:53", "9.9.9.9:53"}}},
 	}
 }
 
@@ -208,6 +222,14 @@ func (c Config) Validate() error {
 			add("api.token required when api.listen %q is not loopback", c.API.Listen)
 		}
 	}
+	if c.API.DoH {
+		if c.TLS.DoH == "" {
+			add("api.doh requires tls.doh")
+		}
+		if c.API.Token == "" {
+			add("api.token required when api.doh serves the UI on the network")
+		}
+	}
 	for _, l := range []string{c.TLS.DoT, c.TLS.DoH} {
 		if l == "" {
 			continue
@@ -215,9 +237,12 @@ func (c Config) Validate() error {
 		if _, _, err := net.SplitHostPort(l); err != nil {
 			add("tls listen %q: %v", l, err)
 		}
-		if c.TLS.Cert == "" || c.TLS.Key == "" {
-			add("tls.cert and tls.key required for dot/doh")
+		if len(c.TLS.ACME.Domains) == 0 && (c.TLS.Cert == "" || c.TLS.Key == "") {
+			add("tls.cert and tls.key (or tls.acme.domains) required for dot/doh")
 		}
+	}
+	if len(c.TLS.ACME.Domains) > 0 && c.TLS.ACME.Token == "" {
+		add("tls.acme.token required with tls.acme.domains")
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid config: %s", strings.Join(errs, "; "))

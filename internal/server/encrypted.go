@@ -23,13 +23,17 @@ func (s *Server) ListenDoT(addr string, cfg *tls.Config) (net.Addr, error) {
 }
 
 // ListenDoH binds a DNS-over-HTTPS listener (RFC 8484) serving /dns-query.
-func (s *Server) ListenDoH(addr string, cfg *tls.Config) (net.Addr, error) {
+// A non-nil web handler (the UI and API) is served on every other path.
+func (s *Server) ListenDoH(addr string, cfg *tls.Config, web http.Handler) (net.Addr, error) {
 	ln, err := tls.Listen("tcp", addr, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("listen doh %s: %w", addr, err)
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/dns-query", DoHHandler(s.handler))
+	if web != nil {
+		mux.Handle("/", web)
+	}
 	hs := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	s.https = append(s.https, hs)
 	s.httpLns = append(s.httpLns, ln)

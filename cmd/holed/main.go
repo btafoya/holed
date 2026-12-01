@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/btafoya/holed/internal/acme"
 	"github.com/btafoya/holed/internal/api"
 	"github.com/btafoya/holed/internal/cache"
 	"github.com/btafoya/holed/internal/config"
@@ -214,28 +216,31 @@ func run() error {
 		tlsCert.Store(&c)
 		return nil
 	}
+	useACME := len(cfg.TLS.ACME.Domains) > 0
+	var tc *tls.Config
 	if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
-		if err := loadCert(); err != nil {
-			return fmt.Errorf("tls: %w", err)
-		}
-		tc := &tls.Config{
-			MinVersion:     tls.VersionTLS12,
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return tlsCert.Load(), nil },
-		}
-		if cfg.TLS.DoT != "" {
-			if _, err := srv.ListenDoT(cfg.TLS.DoT, tc); err != nil {
-				return err
+		if !useACME {
+			if err := loadCert(); err != nil {
+				return fmt.Errorf("tls: %w", err)
 			}
 		}
-		if cfg.TLS.DoH != "" {
-			if _, err := srv.ListenDoH(cfg.TLS.DoH, tc); err != nil {
-				return err
-			}
+		tc = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				c := tlsCert.Load()
+				if c == nil { // ACME still obtaining; plain DNS keeps serving meanwhile
+					return nil, errors.New("certificate not ready")
+				}
+				return c, nil
+			},
 		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if useACME {
+		go acme.Run(ctx, cfg.TLS.ACME, tlsCert.Store, log)
+	}
 
 	// Resolver caches survive restarts in cache.db (disposable: a bad file is replaced).
 	saved := make(chan struct{})
@@ -287,9 +292,28 @@ func run() error {
 	}
 
 	reloadAll := func() { reload(); reloadLocal(); reloadNTA() }
+	var web http.Handler
+	if cfg.API.Listen != "" || cfg.API.DoH {
+		web = (&api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Status: status, Token: cfg.API.Token}).Handler()
+	}
+	if tc != nil {
+		if cfg.TLS.DoT != "" {
+			if _, err := srv.ListenDoT(cfg.TLS.DoT, tc); err != nil {
+				return err
+			}
+		}
+		if cfg.TLS.DoH != "" {
+			var w http.Handler // UI and API share the DoH listener
+			if cfg.API.DoH {
+				w = web
+			}
+			if _, err := srv.ListenDoH(cfg.TLS.DoH, tc, w); err != nil {
+				return err
+			}
+		}
+	}
 	if cfg.API.Listen != "" {
-		api := &api.API{Gravity: gdb, Queries: qdb, Filter: flt, Reload: reloadAll, Status: status, Token: cfg.API.Token}
-		hs := &http.Server{Addr: cfg.API.Listen, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
+		hs := &http.Server{Addr: cfg.API.Listen, Handler: web, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 		ln, err := net.Listen("tcp", cfg.API.Listen)
 		if err != nil {
 			return fmt.Errorf("api listen: %w", err)
@@ -319,7 +343,7 @@ func run() error {
 			select {
 			case <-hup:
 				reloadAll()
-				if cfg.TLS.DoT != "" || cfg.TLS.DoH != "" {
+				if tc != nil && !useACME {
 					if err := loadCert(); err != nil {
 						log.Error("tls reload failed; keeping previous certificate", "err", err)
 					}

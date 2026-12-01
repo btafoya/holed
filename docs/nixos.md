@@ -67,3 +67,31 @@ Open the ports you actually use (`53`, the API port, `853`/`443` for DoT/DoH).
 - Reload certificates: `systemctl reload holed` (SIGHUP).
 - Update: bump the checkout/tarball tag. When Go dependencies change, `vendorHash` in
   `packaging/nix/package.nix` must be updated (set it to `lib.fakeHash`, build, copy the printed hash).
+
+## Encrypted DNS (DoT/DoH) with Let's Encrypt
+
+holed obtains and renews its own certificate (DNS-01 on Cloudflare). The token is a secret
+inline in the toml, so on NixOS it ends up in the world-readable Nix store; use a token scoped
+to one zone (Zone:Read + DNS:Edit).
+
+```nix
+services.holed.settings.tls = {
+  dot = ":853";
+  doh = ":443";
+  acme = {
+    domains = [ "dns.example.com" ];
+    email = "you@example.com";
+    token = "<cloudflare token>";
+  };
+};
+networking.firewall.allowedTCPPorts = [ 853 443 ];
+```
+
+Add a local record so LAN clients resolve `dns.example.com` to the host
+(`POST /api/records`). Clients: Android Private DNS `dns.example.com`; DoH
+`https://dns.example.com/dns-query`; systemd-resolved `DNS=<host-ip>#dns.example.com` with `DNSOverTLS=yes`.
+Set `acme.staging = true` first to test without rate limits.
+
+To serve the web UI on the same HTTPS listener as DoH, set `services.holed.settings.api.doh = true;`
+(`tls.doh` and an API token are required) and browse `https://dns.example.com/`; DoH stays at `/dns-query`.
+The loopback/LAN `api.listen` port keeps working unless you set `api.listen = ""`.
