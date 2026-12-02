@@ -39,8 +39,9 @@ func TestLiveDNSSEC(t *testing.T) {
 		{"www.cloudflare.com.", dns.TypeAAAA, 0, true, false},
 		{"iana.org.", dns.TypeA, 0, true, false}, // NSEC3 zone
 		{"example.com.", dns.TypeAAAA, 0, true, false},
-		{"google.com.", dns.TypeA, 0, false, false},       // unsigned
-		{"dnssec-failed.org.", dns.TypeA, 0, false, true}, // deliberately broken
+		{"info.hillsdale.edu.", dns.TypeA, 0, true, false}, // CNAME chain; DS for a CNAME owner returns the CNAME
+		{"google.com.", dns.TypeA, 0, false, false},        // unsigned
+		{"dnssec-failed.org.", dns.TypeA, 0, false, true},  // deliberately broken
 	} {
 		m, err := ask(c.name, c.typ)
 		if c.wantFail {

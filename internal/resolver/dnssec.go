@@ -359,13 +359,28 @@ func (v *Validator) dsFor(ctx context.Context, name string) (dsEntry, error) {
 		return dsEntry{}, err
 	}
 	e := dsEntry{exp: v.now().Add(10 * time.Minute)}
-	var set *rrset
+	var set, cname *rrset
 	for _, s := range group(resp.Answer) {
-		if s.rrs[0].Header().Rrtype == dns.TypeDS && dns.CanonicalName(s.rrs[0].Header().Name) == name {
+		if dns.CanonicalName(s.rrs[0].Header().Name) != name {
+			continue
+		}
+		switch s.rrs[0].Header().Rrtype {
+		case dns.TypeDS:
 			set = s
+		case dns.TypeCNAME:
+			cname = s
 		}
 	}
 	switch {
+	case set == nil && cname != nil:
+		// A CNAME owner is never a zone cut; the parent answers with the
+		// signed CNAME instead of a DS denial.
+		if err := v.verify(ctx, cname); err != nil {
+			if !errors.Is(err, errInsecure) {
+				return dsEntry{}, fmt.Errorf("DS %s (CNAME): %w", name, err)
+			}
+			e.isCut = true
+		}
 	case set != nil:
 		if err := v.verify(ctx, set); err != nil {
 			if errors.Is(err, errInsecure) { // parent zone unsigned: so is this one

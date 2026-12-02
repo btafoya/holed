@@ -83,3 +83,24 @@ func TestValidatorSecureTamperedAndAnchorMismatch(t *testing.T) {
 		t.Fatal("wrong anchor accepted")
 	}
 }
+
+// A DS query for a CNAME owner (not a zone cut) is answered with the signed
+// CNAME, not a denial; it must not be treated as bogus (info.hillsdale.edu).
+func TestValidatorDSQueryAnsweredWithCNAME(t *testing.T) {
+	root, ex := newKey(t, "."), newKey(t, "example.")
+	cname := ex.sign(t, "example.", rr(t, "www.example. 300 CNAME target.example."))
+	m := mapResolver{
+		".|DNSKEY":           {Answer: root.sign(t, ".", root.key)},
+		"example.|DS":        {Answer: root.sign(t, ".", ex.key.ToDS(dns.SHA256))},
+		"example.|DNSKEY":    {Answer: ex.sign(t, "example.", ex.key)},
+		"www.example.|DS":    {Answer: cname},
+		"www.example.|CNAME": {Answer: cname},
+	}
+	q := new(dns.Msg)
+	q.SetQuestion("www.example.", dns.TypeCNAME)
+	v := &Validator{Inner: m, Anchors: []*dns.DS{root.key.ToDS(dns.SHA256)}}
+	resp, err := v.Resolve(context.Background(), q)
+	if err != nil || !resp.AuthenticatedData {
+		t.Fatalf("resp=%v err=%v", resp, err)
+	}
+}
