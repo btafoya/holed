@@ -132,6 +132,29 @@ func TestSanitizeDropsStrayRecords(t *testing.T) {
 	if len(m.Answer) != 2 || len(m.Ns) != 1 {
 		t.Fatalf("answer=%v ns=%v", m.Answer, m.Ns)
 	}
+
+	// ns1.vultr.com appends records for another zone along the CNAME chain;
+	// they must be dropped so the chain is re-resolved at the right servers.
+	m = &dns.Msg{Answer: []dns.RR{
+		rr(t, "www.vultr.com. 300 CNAME www.vultr.com.cdn.cloudflare.net."),
+		rr(t, "www.vultr.com.cdn.cloudflare.net. 300 CNAME cloudflare.net."),
+		rr(t, "cloudflare.net. 300 A 167.179.118.50"),
+	}}
+	sanitize(m, "www.vultr.com.", "vultr.com.")
+	if len(m.Answer) != 1 {
+		t.Fatalf("out-of-zone answers kept: %v", m.Answer)
+	}
+
+	// An in-zone record reached only through an out-of-zone hop is dropped too.
+	m = &dns.Msg{Answer: []dns.RR{
+		rr(t, "a.example. 60 CNAME x.other."),
+		rr(t, "x.other. 60 CNAME b.example."),
+		rr(t, "b.example. 60 A 192.0.2.66"),
+	}}
+	sanitize(m, "a.example.", "example.")
+	if len(m.Answer) != 1 {
+		t.Fatalf("chain through out-of-zone hop kept: %v", m.Answer)
+	}
 }
 
 func TestNTA(t *testing.T) {

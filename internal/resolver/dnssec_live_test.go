@@ -40,6 +40,7 @@ func TestLiveDNSSEC(t *testing.T) {
 		{"iana.org.", dns.TypeA, 0, true, false}, // NSEC3 zone
 		{"example.com.", dns.TypeAAAA, 0, true, false},
 		{"info.hillsdale.edu.", dns.TypeA, 0, true, false}, // CNAME chain; DS for a CNAME owner returns the CNAME
+		{"www.vultr.com.", dns.TypeA, 0, false, false},     // unsigned zone; its servers append bogus out-of-zone CNAME data
 		{"google.com.", dns.TypeA, 0, false, false},        // unsigned
 		{"dnssec-failed.org.", dns.TypeA, 0, false, true},  // deliberately broken
 	} {

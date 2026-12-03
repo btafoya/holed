@@ -266,13 +266,15 @@ func isReferral(resp *dns.Msg, zone, name string) bool {
 }
 
 // sanitize drops records an authoritative server had no business sending:
-// answers outside the CNAME chain of qname, and authority data outside zone.
+// answers outside zone or outside the in-zone CNAME chain of qname (resolve
+// chases the rest at the right servers), and authority data outside zone.
 func sanitize(m *dns.Msg, qname, zone string) {
+	inZone := func(rr dns.RR) bool { return dns.IsSubDomain(zone, dns.CanonicalName(rr.Header().Name)) }
 	names := map[string]bool{dns.CanonicalName(qname): true}
 	for grew := true; grew; {
 		grew = false
 		for _, rr := range m.Answer {
-			if c, ok := rr.(*dns.CNAME); ok && names[dns.CanonicalName(c.Hdr.Name)] && !names[dns.CanonicalName(c.Target)] {
+			if c, ok := rr.(*dns.CNAME); ok && inZone(c) && names[dns.CanonicalName(c.Hdr.Name)] && !names[dns.CanonicalName(c.Target)] {
 				names[dns.CanonicalName(c.Target)] = true
 				grew = true
 			}
@@ -280,6 +282,9 @@ func sanitize(m *dns.Msg, qname, zone string) {
 	}
 	m.Answer = slices.DeleteFunc(m.Answer, func(rr dns.RR) bool {
 		owner := dns.CanonicalName(rr.Header().Name)
+		if !inZone(rr) {
+			return true
+		}
 		if names[owner] {
 			return false
 		}
