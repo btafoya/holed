@@ -1,7 +1,6 @@
 # holed
 
-A Pi-hole-style DNS sinkhole written in Go, with no dnsmasq. `gravity.db` uses a
-Pi-hole-compatible table layout; everything else is a clean design.
+A very simple DNS server that doesn't rely on other DNS providers. supports secure DNS on your network using SSL certificates provided by Let's Encypt.
 
 Features: UDP/TCP DNS, cache, built-in iterative recursion from the root servers
 (the default; `dns.mode = recursive|hybrid|forward`), DNSSEC validation (on by
