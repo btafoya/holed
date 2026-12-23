@@ -280,6 +280,15 @@ func sanitize(m *dns.Msg, qname, zone string) {
 			}
 		}
 	}
+	// NXDOMAIN describes the end of the CNAME chain (RFC 6604); a server has no
+	// say about a target outside its zone, so let resolve ask who does.
+	if m.Rcode == dns.RcodeNameError {
+		for n := range names {
+			if !dns.IsSubDomain(zone, n) {
+				m.Rcode = dns.RcodeSuccess
+			}
+		}
+	}
 	m.Answer = slices.DeleteFunc(m.Answer, func(rr dns.RR) bool {
 		owner := dns.CanonicalName(rr.Header().Name)
 		if !inZone(rr) {
